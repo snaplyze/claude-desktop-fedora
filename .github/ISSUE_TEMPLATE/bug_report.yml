@@ -55,7 +55,7 @@ body:
         - Desktop: (Workstation, Silverblue, Kinoite, other)
         - Architecture: (x86_64, aarch64)
         - claude-update version:
-        - Install mode: (app, ide, both)
+        - Session: (Wayland, X11)
     validations:
       required: true
 
@@ -63,7 +63,7 @@ body:
     id: logs
     attributes:
       label: Relevant output
-      description: Paste `claude-update status`, `claude-update check`, or the failing command output.
+      description: Paste `claude-update status`, `claude-update doctor`, `claude-update check`, or the failing command output.
       render: shell
 
   - type: checkboxes

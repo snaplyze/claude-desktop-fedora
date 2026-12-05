@@ -152,6 +152,16 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertTrue(proc.stdout.startswith("100755 "), proc.stdout)
 
+    def test_bug_report_template_matches_project(self) -> None:
+        path = ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn("app, ide, both", text)
+        self.assertIn("Session: (Wayland, X11)", text)
+        self.assertIn("claude-update doctor", text)
+        data = yaml.safe_load(text)
+        self.assertIsInstance(data, dict)
+        self.assertEqual(data.get("name"), "Bug report")
+
     def test_no_leftovers_from_the_template(self) -> None:
         skip_dirs = {".git", "__pycache__", ".ruff_cache", ".venv", ".pytest_cache", "dist", "build"}
         skip_files = {"test_workflows_and_shims.py", "NOTICE.md", "LICENSE"}
