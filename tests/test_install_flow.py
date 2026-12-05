@@ -1335,18 +1335,152 @@ class SelfUpdateTests(RepoTestCase):
     def test_updates_installed_cli(self) -> None:
         new = CLI_PATH.read_text().replace(f'VERSION = "{cli.VERSION}"', 'VERSION = "9.9.9"', 1)
         env = self.serve_release(new)
+        self.repo.requested_paths.clear()
         with mock.patch.dict(os.environ, env):
             self.assertEqual(self.main("self-update"), 0, self.err.getvalue())
         self.assertIn('VERSION = "9.9.9"', self.paths.cli.read_text())
         self.assertTrue(os.access(self.paths.cli, os.X_OK))
         self.assertIn("9.9.9", self.out.getvalue())
+        self.assertEqual(self.repo.requested_paths, ["/SHA256SUMS", "/claude-update"])
 
-        # Running self-update again with identical content reports already up to date.
+        # Running self-update again with identical content makes only 1 request (SHA256SUMS).
         self.out.truncate(0)
         self.out.seek(0)
+        self.repo.requested_paths.clear()
         with mock.patch.dict(os.environ, env):
             self.assertEqual(self.main("self-update"), 0, self.err.getvalue())
         self.assertIn("already the latest release", self.out.getvalue())
+        self.assertEqual(self.repo.requested_paths, ["/SHA256SUMS"])
+
+    def test_self_update_preserves_raw_bytes_respects_lock_and_validates_base_url(self) -> None:
+        import hashlib
+
+        # Raw bytes (including CRLF) must be preserved so on-disk SHA-256 matches SHA256SUMS.
+        raw_crlf = b'#!/usr/bin/env python3\r\nVERSION = "9.9.8"\r\n'
+        (self.repo.root / "claude-update").write_bytes(raw_crlf)
+        digest = hashlib.sha256(raw_crlf).hexdigest()
+        (self.repo.root / "SHA256SUMS").write_text(f"{digest}  claude-update\n")
+        env = {"CLAUDE_UPDATE_RELEASE_BASE_URL": self.repo.url}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.main("self-update"), 0, self.err.getvalue())
+        self.assertEqual(self.paths.cli.read_bytes(), raw_crlf)
+
+        # Non-executable or symlinked paths.cli with matching SHA-256 must be repaired, not skipped.
+        self.paths.cli.chmod(0o644)
+        self.repo.requested_paths.clear()
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.main("self-update"), 0, self.err.getvalue())
+        self.assertEqual(self.repo.requested_paths, ["/SHA256SUMS", "/claude-update"])
+        self.assertTrue(os.access(self.paths.cli, os.X_OK))
+
+        other = self.tmp / "symlink-target"
+        other.write_bytes(raw_crlf)
+        other.chmod(0o755)
+        self.paths.cli.unlink()
+        os.symlink(other, self.paths.cli)
+        self.repo.requested_paths.clear()
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.main("self-update"), 0, self.err.getvalue())
+        self.assertEqual(self.repo.requested_paths, ["/SHA256SUMS", "/claude-update"])
+        self.assertFalse(self.paths.cli.is_symlink())
+
+        # Invalid UTF-8 or NUL byte in downloaded CLI is rejected cleanly without traceback.
+        for bad_bytes, err_needle in (
+            (b"\xff\xfe\x00invalid", "not valid UTF-8"),
+            (b"VERSION = '1.0.0'\x00\n", "does not parse"),
+        ):
+            (self.repo.root / "claude-update").write_bytes(bad_bytes)
+            bad_digest = hashlib.sha256(bad_bytes).hexdigest()
+            (self.repo.root / "SHA256SUMS").write_text(f"{bad_digest}  claude-update\n")
+            self.err.truncate(0)
+            self.err.seek(0)
+            with self.subTest(err_needle=err_needle), mock.patch.dict(os.environ, env):
+                self.assertEqual(self.main("self-update"), 1)
+            self.assertIn(err_needle, self.err.getvalue())
+        self.assertEqual(self.paths.cli.read_bytes(), raw_crlf)
+
+        # Lock contention aborts cleanly.
+        (self.repo.root / "claude-update").write_bytes(raw_crlf)
+        (self.repo.root / "SHA256SUMS").write_text(f"{digest}  claude-update\n")
+        self.err.truncate(0)
+        self.err.seek(0)
+        with cli.locked(self.paths), mock.patch.dict(os.environ, env):
+            self.assertEqual(self.main("self-update"), 1)
+        self.assertIn("already running", self.err.getvalue())
+
+        # Invalid CLAUDE_UPDATE_RELEASE_BASE_URL values (query, fragment, spaces, control,
+        # credentials, malformed IPv6, invalid port).
+        for bad_url in (
+            "https://example.invalid/rel?a=1",
+            "https://example.invalid/rel#frag",
+            "https://example.invalid/rel with space",
+            "https://example.invalid/rel\n",
+            "https://user:TOPSECRET@example.invalid/rel",
+            "http://user:TOPSECRET@example.invalid/rel",
+            "https://[::1/rel",
+            "https://example.invalid:0/rel",
+            "https://example.invalid:99999/rel",
+        ):
+            self.err.truncate(0)
+            self.err.seek(0)
+            with (
+                self.subTest(bad_url=bad_url),
+                mock.patch.dict(os.environ, {"CLAUDE_UPDATE_RELEASE_BASE_URL": bad_url}),
+            ):
+                self.assertEqual(self.main("self-update", upstream=cli.Upstream()), 1)
+            self.assertNotIn("TOPSECRET", self.err.getvalue())
+
+    def test_self_update_pins_github_release_tag_via_head_redirect(self) -> None:
+        # 1) Valid tag redirect pins both SHA256SUMS and claude-update to the same tag URL.
+        seen_urls: list[str] = []
+
+        def fake_get(self_sess, url, dest, **kwargs):
+            seen_urls.append(url)
+            if url.endswith("/SHA256SUMS"):
+                dest.write_text(f"{'a' * 64}  claude-update\n")
+                return "0" * 64
+            raise AssertionError(f"unexpected download url: {url}")
+
+        self.paths.cli.parent.mkdir(parents=True, exist_ok=True)
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"CLAUDE_UPDATE_RELEASE_BASE_URL", "CLAUDE_UPDATE_RELEASE_REPO"}
+        }
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(
+                cli.HttpSession,
+                "resolve_redirect",
+                return_value="https://github.com/snaplyze/claude-desktop-fedora/releases/tag/v1.2.3",
+            ) as resolve_mock,
+            mock.patch.object(cli.HttpSession, "get", fake_get),
+            mock.patch.object(cli, "_file_sha256", return_value="a" * 64),
+        ):
+            self.assertEqual(self.main("self-update", upstream=cli.Upstream()), 0, self.err.getvalue())
+        resolve_mock.assert_called_once()
+        self.assertEqual(
+            seen_urls,
+            [
+                "https://github.com/snaplyze/claude-desktop-fedora/releases/download/v1.2.3/SHA256SUMS"
+            ],
+        )
+
+        # 2) Redirect to a different repo, traversal tag, or non-tag URL is rejected.
+        for bad_target, expected_err in (
+            ("https://github.com/evil/other/releases/tag/v1.2.3", "does not match"),
+            ("https://github.com/snaplyze/claude-desktop-fedora/releases/tag/..", "is invalid"),
+            ("https://github.com/snaplyze/claude-desktop-fedora/releases", "could not resolve"),
+        ):
+            self.err.truncate(0)
+            self.err.seek(0)
+            with (
+                self.subTest(bad_target=bad_target),
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(cli.HttpSession, "resolve_redirect", return_value=bad_target),
+            ):
+                self.assertEqual(self.main("self-update", upstream=cli.Upstream()), 1)
+            self.assertIn(expected_err, self.err.getvalue())
 
     def test_checksum_mismatch(self) -> None:
         self.paths.cli.parent.mkdir(parents=True, exist_ok=True)

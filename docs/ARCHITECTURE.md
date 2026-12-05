@@ -16,16 +16,16 @@
 ### Bootstrap shims
 
 `install.sh` uses a sibling `claude-update` when run from a trusted local clone
-(user-owned, not a symlink, not world-writable) and no `CLAUDE_UPDATE_RELEASE_BASE_URL`
-override is set; otherwise it downloads `claude-update` and `SHA256SUMS` from the
-configured HTTPS base URL or the latest GitHub release, verifies the checksum, and runs
-the CLI.
+(user-owned, not a symlink, not world-writable) and neither `CLAUDE_UPDATE_RELEASE_BASE_URL`
+nor `CLAUDE_UPDATE_RELEASE_REPO` is set; otherwise it downloads `claude-update` and
+`SHA256SUMS` from the configured HTTPS base URL or the latest GitHub release (resolved via
+`HEAD`), verifies the checksum, and runs the CLI.
 
 `uninstall.sh` prefers an already installed `~/.local/bin/claude-update`, then a
 trusted sibling `claude-update` in a local clone, then `claude-update` on `PATH`
-(unless `CLAUDE_UPDATE_RELEASE_BASE_URL` is set), falling back to downloading and
-verifying `claude-update` and `SHA256SUMS` from the configured HTTPS base URL or the
-latest GitHub release.
+(unless `CLAUDE_UPDATE_RELEASE_BASE_URL` or `CLAUDE_UPDATE_RELEASE_REPO` is set),
+falling back to downloading and verifying `claude-update` and `SHA256SUMS` from the
+configured HTTPS base URL or the latest GitHub release (resolved via `HEAD`).
 
 ### `claude-update`
 
