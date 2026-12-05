@@ -89,13 +89,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--download", text)
 
     def test_no_leftovers_from_the_template(self) -> None:
-        for path in ROOT.rglob("*"):
-            if not path.is_file() or {".git", "__pycache__", ".ruff_cache"} & set(path.parts):
-                continue
-            if path.name in {"test_workflows_and_shims.py", "NOTICE.md", "LICENSE"}:
-                continue
-            with self.subTest(path=str(path.relative_to(ROOT))):
-                self.assertNotIn("antigravity", path.read_text(errors="replace").lower())
+        skip_dirs = {".git", "__pycache__", ".ruff_cache", ".venv", ".pytest_cache", "dist", "build"}
+        skip_files = {"test_workflows_and_shims.py", "NOTICE.md", "LICENSE"}
+        for dirpath, dirnames, filenames in os.walk(ROOT):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for filename in filenames:
+                if filename in skip_files:
+                    continue
+                path = Path(dirpath) / filename
+                rel = str(path.relative_to(ROOT))
+                with self.subTest(path=rel):
+                    self.assertFalse(
+                        "antigravity" in path.read_text(errors="replace").lower(),
+                        f"unexpected template reference in {rel}",
+                    )
 
     def test_version_matches_changelog(self) -> None:
         version = re.search(r'^VERSION = "([^"]+)"', CLI_PATH.read_text(), re.MULTILINE).group(1)

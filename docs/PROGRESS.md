@@ -36,15 +36,17 @@ Last updated: 2026-12-05
   - Live upgrade while running: **verified** (`18.0.0` running -> `claude-update update` -> `18.35363.2` activated, running PID stayed alive, both `18.0.0` and `18.35363.2` kept). Found and fixed bug where subsequent `install --force` on same version overwrote `previous_dir` and pruned running `18.0.0`; added regression tests for `previous_dir` and `running_version_dirs`.
   - Systemd timer & notification: **verified** (`claude-update.timer` active in `list-timers`, manual `systemctl --user start claude-update.service` exited `0/SUCCESS`, wrote `~/.local/state/claude-update/notified` = `18.35363.2`).
   - Uninstall: **verified** (refused while running with exit `1`; `--dry-run` changed nothing; `uninstall -y --self` removed all 10 manifest files, `app_root`, `config_dir`, `state_dir`, CLI, and systemd units with 0 leftovers, while preserving `~/.config/Claude`).
+- **Phase 4A — Python 3.10–3.14 compatibility**:
+  - Found and fixed bug in `test_no_leftovers_from_the_template` scanning `.venv` (which contains Python's built-in easter egg and tripped local venv runs).
+  - Verified full 111-test suite + `py_compile` + `requirements-test.txt` on Python `3.10.22`, `3.11.17`, `3.12.15`, `3.13.16`, `3.14.8` (via `uv run --no-project`) and system `3.15.2` — all `OK`.
 
 ## In progress
 
-- **Phase 4 — Backlog**:
-  - 4A: Python 3.10–3.14 compatibility via `uv`/`podman`.
+- **Phase 4B — Actionable update notification (`notify-send -A`)**:
+  - Implement compact daemon detection, transient `systemd-run` `_notify-wait` helper with background `claude-update update` + follow-up notification, and non-blocking fallback.
 
 ## Next
 
-- 4B: Actionable update notification (`notify-send -A`, transient systemd-run unit + background `claude-update update` + follow-up notification, missing-daemon handling).
 - 4C: Atomic / `cowork` / `dnf5 repoquery` + `podman` simulation.
 - 4D: `check --json` and `status --json`.
 - 4E: `README.ru.md`.
