@@ -813,14 +813,14 @@ def installed_version(paths: Paths) -> str | None:
     return None
 
 
-def running_pids(paths: Paths) -> list[int]:
+def _running_entries(paths: Paths) -> list[tuple[int, str]]:
     root = str(paths.app_root) + os.sep
-    pids: list[int] = []
+    entries: list[tuple[int, str]] = []
     try:
-        entries = os.listdir("/proc")
+        proc_entries = os.listdir("/proc")
     except OSError:
-        return pids
-    for entry in entries:
+        return entries
+    for entry in proc_entries:
         if not entry.isdigit():
             continue
         try:
@@ -828,8 +828,23 @@ def running_pids(paths: Paths) -> list[int]:
         except OSError:
             continue
         if exe.startswith(root):
-            pids.append(int(entry))
-    return sorted(pids)
+            entries.append((int(entry), exe))
+    return sorted(entries)
+
+
+def running_pids(paths: Paths) -> list[int]:
+    return [pid for pid, _ in _running_entries(paths)]
+
+
+def running_version_dirs(paths: Paths) -> set[str]:
+    prefix = str(paths.versions_dir) + os.sep
+    dirs: set[str] = set()
+    for _, exe in _running_entries(paths):
+        if exe.startswith(prefix):
+            name = exe[len(prefix) :].split(os.sep, 1)[0]
+            if name:
+                dirs.add(name)
+    return dirs
 
 
 def load_config(paths: Paths) -> dict[str, Any]:
@@ -1114,11 +1129,18 @@ def cmd_install(
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
+        new_dir = version_dirname(pkg.version)
         previous = read_manifest(paths) or {}
-        write_manifest(paths, pkg.version, files, previous_dir=previous.get("current_dir"))
-        keep = {version_dirname(pkg.version)}
-        if isinstance(previous.get("current_dir"), str):
-            keep.add(previous["current_dir"])
+        prev_current = previous.get("current_dir")
+        if isinstance(prev_current, str) and prev_current != new_dir:
+            previous_dir: str | None = prev_current
+        else:
+            old_prev = previous.get("previous_dir")
+            previous_dir = old_prev if isinstance(old_prev, str) and old_prev != new_dir else None
+        write_manifest(paths, pkg.version, files, previous_dir=previous_dir)
+        keep = {new_dir} | running_version_dirs(paths)
+        if previous_dir is not None:
+            keep.add(previous_dir)
         prune_versions(paths, keep)
         refresh_desktop_caches(paths)
         install_self(paths)

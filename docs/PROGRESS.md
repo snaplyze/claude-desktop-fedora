@@ -10,40 +10,48 @@ Last updated: 2026-12-05
 - Local tools: `uv`, `podman`, `docker`, `gpg`, `ruff`, `shellcheck`, `notify-send 0.8.9`, `gdbus`
 - User namespaces: `user.max_user_namespaces = 115113`
 - DBus services: `org.freedesktop.Notifications` active, `org.freedesktop.secrets` active
-- Existing Claude Desktop install: none found (`rpm`, `flatpak`, `PATH`, `~/.local`, `~/.config`)
-- `make check` baseline: `102 tests in 36.806s`, `OK` (`py_compile`, `ruff`, `shellcheck`, `bash -n`, mock GPG repo tests)
+- Existing Claude Desktop install: none found before Phase 3
+- `make check` baseline: `102 tests in 36.806s`, `OK`
 
 ## Done
 
 - **Phase 0 — Preparation** (`bf154b5`):
-  - Read `AGENTS.md`, `README.md`, `docs/ARCHITECTURE.md`, `NOTICE.md`, `claude-update`, `tests/support.py`, and test suite.
-  - Recorded baseline (`Python 3.15.2`, 102/102 tests in 36.806s, `make check` green).
-  - Committed `AGENTS.md` and `docs/PROGRESS.md`.
-- **Phase 1 — Measure real upstream**:
-  - Measured `downloads.claude.ai/claude-desktop/{key.asc,apt/stable/...}` in isolated temp `HOME`.
-  - Recorded full commands and output excerpts in `docs/UPSTREAM-NOTES.md`.
-  - Found discrepancy: `dists/stable/InRelease` returns HTTP 404; upstream serves `dists/stable/Release` + detached `dists/stable/Release.gpg` (signed by pinned primary key `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`, `Valid-Until` present, 75 `Packages` stanzas for `amd64`/`arm64`, `data.tar.xz`, layout matches).
-  - Implemented strict HTTP-404-only fallback to `Release` + `Release.gpg` with identical `GOODSIG` + pinned-primary `VALIDSIG` + `Valid-Until` checks, added 6 detached-signature tests + realistic desktop-action test, proved both primary-key pinning and no-fallback-on-bad-InRelease security tests bite via mutation.
-  - Verified `HOME="$(mktemp -d)" python3 -u claude-update verify-upstream --download` exits `0` against real Anthropic (`claude-desktop 18.35363.2`, 186.7 MiB, `package layout ok`).
+  - Read repo docs, CLI, and tests; recorded baseline; committed `AGENTS.md` and `docs/PROGRESS.md`.
+- **Phase 1 — Measure real upstream** (`195e082`, `9e00061`):
+  - Measured `downloads.claude.ai` (`key.asc`, `Release` + `Release.gpg`, `Packages`, `.deb`) in isolated temp `HOME`; recorded commands and outputs in `docs/UPSTREAM-NOTES.md`.
+  - Fixed HTTP 404 fallback from `InRelease` to detached `Release` + `Release.gpg` with identical `GOODSIG` + pinned-primary `VALIDSIG` + `Valid-Until` checks; proved security tests bite via mutation.
+  - Verified real `verify-upstream --download` passes (`claude-desktop 18.35363.2`, 186.7 MiB, `package layout ok`).
+- **Phase 2 — Real install plan**: approved by owner.
+- **Phase 3 — Real acceptance on this Fedora 45**:
+  - Real `install.sh` succeeded (`claude-desktop 18.35363.2`); `chrome-sandbox` unpacked `0755` (no SUID); `desktop-file-validate` exited `0`; `xdg-mime query default x-scheme-handler/claude` -> `com.anthropic.Claude.desktop`.
+  - Terminal launch (`claude-desktop`) and `.desktop` launch (`gio launch`): **verified** (main process stayed alive, `claude-update status` listed 12 running PIDs).
+  - Electron sandbox without SUID: **verified** (`--enable-sandbox`, isolated `userns`/`pidns`, `NoNewPrivs=1`, `Seccomp=2` on renderers, no `--no-sandbox`).
+  - Wayland: **verified** (native `--ozone-platform=wayland` on GPU and renderer processes; `main.log` confirmed Wayland session).
+  - `claude://` URI (`xdg-open 'claude://claude.ai/new?surface=chat'`): **verified** (`main.log` logged `second-instance: the main window is made; it is shown now`, process stayed alive).
+  - Tray icon: **verified on DBus** (`org.kde.StatusNotifierWatcher` registered 4th SNI item while running and removed it on exit; `main.log` ran `plan-usage-tray-open` cleanup).
+  - Dark theme: **partially verified** (`gsettings get org.gnome.desktop.interface color-scheme` returns `'prefer-dark'`, launcher condition exports `GTK_THEME=Adwaita:dark`; visual GUI inspection not performed by agent).
+  - Login: **not verified automatically** (requires interactive user credentials; `org.freedesktop.secrets` is active and `~/.config/Claude` was created).
+  - GNOME Search Provider: **files verified, GNOME Shell UI not verified** (host runs Umbriel, not GNOME; installed `.ini` and `.service` with rewritten `~/.local/share/claude-desktop-fedora/current/...` path verified).
+  - `status` / `check` / `doctor`: **verified** (`check` exited `0` when current and `100` on `18.0.0 -> 18.35363.2`; `doctor` accurately reported `warn not in the kvm group`).
+  - Live upgrade while running: **verified** (`18.0.0` running -> `claude-update update` -> `18.35363.2` activated, running PID stayed alive, both `18.0.0` and `18.35363.2` kept). Found and fixed bug where subsequent `install --force` on same version overwrote `previous_dir` and pruned running `18.0.0`; added regression tests for `previous_dir` and `running_version_dirs`.
+  - Systemd timer & notification: **verified** (`claude-update.timer` active in `list-timers`, manual `systemctl --user start claude-update.service` exited `0/SUCCESS`, wrote `~/.local/state/claude-update/notified` = `18.35363.2`).
+  - Uninstall: **verified** (refused while running with exit `1`; `--dry-run` changed nothing; `uninstall -y --self` removed all 10 manifest files, `app_root`, `config_dir`, `state_dir`, CLI, and systemd units with 0 leftovers, while preserving `~/.config/Claude`).
 
 ## In progress
 
-- **Phase 2 — Real install plan**:
-  - Present concrete installation and acceptance checklist for Fedora 45 and wait for owner approval before touching real `$HOME`.
+- **Phase 4 — Backlog**:
+  - 4A: Python 3.10–3.14 compatibility via `uv`/`podman`.
 
 ## Next
 
-- **Phase 3 — Real acceptance on this machine** (after owner approval): install, test all checklist items (noting GNOME Shell UI is unverified on Umbriel), fix issues via TDD.
-- **Phase 4 — Backlog** (separate commits after `make check`):
-  - 4A: Python 3.10–3.14 compatibility via `uv`/`podman`.
-  - 4B: Actionable update notification (`notify-send -A`, background `claude-update update` via transient systemd-run unit + follow-up notification, missing-daemon handling).
-  - 4C: Atomic / `cowork` / `dnf5 repoquery` verification (`podman` with `/run/ostree-booted`).
-  - 4D: `check --json` and `status --json`.
-  - 4E: `README.ru.md`.
-  - 4F: Release `0.1.0` dry-run preparation (no tag, no push, no GitHub release).
+- 4B: Actionable update notification (`notify-send -A`, transient systemd-run unit + background `claude-update update` + follow-up notification, missing-daemon handling).
+- 4C: Atomic / `cowork` / `dnf5 repoquery` + `podman` simulation.
+- 4D: `check --json` and `status --json`.
+- 4E: `README.ru.md`.
+- 4F: Release `0.1.0` dry-run preparation (no tag, no push, no GitHub release).
 
 ## Open questions / Rulings
 
-- Desktop session is `umbriel` (Wayland), not GNOME: GNOME Shell Search Provider UI and GNOME AppIndicator extension cannot be verified live here; installed files and DBus `.service` path rewrite will be verified instead.
+- Desktop session is `umbriel` (Wayland), not GNOME: GNOME Shell Search Provider UI and GNOME AppIndicator extension cannot be verified live here.
+- Interactive Anthropic sign-in and visual dark-theme/tray appearance remain for the owner to confirm visually after reinstalling.
 - Approved defaults: Phase 4B uses background `claude-update update` + follow-up notification; Phase 4C uses `dnf5 repoquery` + `podman` Atomic simulation + unit tests.
-- Independent official Anthropic key fingerprint page: web search cites `claude.com` repeating `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, and the signed `.deb`'s `DEBIAN/postinst` embeds the same key, but no separate Anthropic security page on an independent host was directly fetched from CLI.

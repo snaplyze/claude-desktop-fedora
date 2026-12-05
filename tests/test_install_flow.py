@@ -142,6 +142,27 @@ class InstallTests(CliTestCase):
         self.assertEqual((self.paths.current / "version.txt").read_text(), "1.0.0")
         self.assertEqual([c.name for c in self.paths.versions_dir.iterdir()], ["1.0.0"])
 
+    def test_force_reinstall_keeps_previous_version_dir(self) -> None:
+        self.repo.publish("1.0.0")
+        self.main("install")
+        self.repo.publish("1.1.0")
+        self.main("update")
+        self.assertEqual(self.main("install", "--force"), 0)
+        versions = sorted(c.name for c in self.paths.versions_dir.iterdir())
+        self.assertEqual(versions, ["1.0.0", "1.1.0"])
+        manifest = json.loads(self.paths.manifest.read_text())
+        self.assertEqual(manifest["previous_dir"], "1.0.0")
+
+    def test_prune_never_removes_a_running_version_dir(self) -> None:
+        for version in ("1.0.0", "1.1.0"):
+            self.repo.publish(version)
+            self.main("update" if version != "1.0.0" else "install")
+        self.repo.publish("1.2.0")
+        with mock.patch.object(cli, "running_version_dirs", return_value={"1.0.0"}):
+            self.assertEqual(self.main("update"), 0)
+        versions = sorted(c.name for c in self.paths.versions_dir.iterdir())
+        self.assertEqual(versions, ["1.0.0", "1.1.0", "1.2.0"])
+
     def test_dry_run_changes_nothing(self) -> None:
         self.repo.publish("1.0.0")
         self.assertEqual(self.main("install", "--dry-run"), 0)
