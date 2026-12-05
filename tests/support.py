@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
 import importlib.machinery
 import importlib.util
 import io
 import lzma
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -148,6 +150,31 @@ class GpgKey:
         )
 
 
+_GPG_CACHE_DIR: Path | None = None
+_GPG_KEY_CACHE: dict[str, GpgKey] = {}
+
+
+def _cleanup_gpg_cache() -> None:
+    for key in _GPG_KEY_CACHE.values():
+        key.close()
+    _GPG_KEY_CACHE.clear()
+    if _GPG_CACHE_DIR is not None:
+        shutil.rmtree(_GPG_CACHE_DIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_gpg_cache)
+
+
+def cached_gpg_key(name: str) -> GpgKey:
+    """Return a process-cached read-only signing key (cleaned up at exit)."""
+    global _GPG_CACHE_DIR
+    if name not in _GPG_KEY_CACHE:
+        if _GPG_CACHE_DIR is None:
+            _GPG_CACHE_DIR = Path(tempfile.mkdtemp(prefix="cu-gpgcache-"))
+        _GPG_KEY_CACHE[name] = GpgKey(_GPG_CACHE_DIR, name)
+    return _GPG_KEY_CACHE[name]
+
+
 class _QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, format, *args):  # noqa: A002
         pass
@@ -167,7 +194,9 @@ class MockRepo:
         self.detached_release = False
         handler = functools.partial(_QuietHandler, directory=str(self.root))
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         self.thread.start()
         (self.root / "key.asc").write_text(key.armored)
 
@@ -288,16 +317,12 @@ class FakeTools:
         return any(call[: len(prefix)] == list(prefix) for call in self.calls)
 
 
-class CliTestCase(unittest.TestCase):
-    """A temporary HOME, a mock repository and a captured-output context."""
+class CliBaseTestCase(unittest.TestCase):
+    """A temporary HOME, mocked external tools, and a captured-output context."""
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="cu-test-"))
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
-        self.key = GpgKey(self.tmp, "anthropic-mock")
-        self.addCleanup(self.key.close)
-        self.repo = MockRepo(self.tmp, self.key)
-        self.addCleanup(self.repo.close)
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
 
         home = self.tmp / "home"
         home.mkdir()
@@ -317,14 +342,33 @@ class CliTestCase(unittest.TestCase):
         self.out = io.StringIO()
         self.err = io.StringIO()
 
+    def _default_upstream(self):
+        return cli.Upstream()
+
     def main(self, *argv: str, upstream=None) -> int:
         return cli.main(
             list(argv),
             paths=self.paths,
-            upstream=upstream or self.repo.upstream(),
+            upstream=upstream or self._default_upstream(),
             out=self.out,
             err=self.err,
         )
 
     def ctx(self, upstream=None):
-        return cli.Ctx(self.paths, upstream or self.repo.upstream(), self.out, self.err)
+        return cli.Ctx(self.paths, upstream or self._default_upstream(), self.out, self.err)
+
+
+class RepoTestCase(CliBaseTestCase):
+    """CliBaseTestCase plus a local mock signed APT repository."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.key = cached_gpg_key("anthropic-mock")
+        self.repo = MockRepo(self.tmp, self.key)
+        self.addCleanup(self.repo.close)
+
+    def _default_upstream(self):
+        return self.repo.upstream()
+
+
+CliTestCase = RepoTestCase

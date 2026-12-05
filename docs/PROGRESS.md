@@ -36,12 +36,12 @@
   - *Путь и нагрузка:* полный `make test` (121 тест, 83 `CliTestCase`, 88 `GpgKey`, 86 `MockRepo.close()`).
   - *Инварианты:* изоляция каждого теста (свежие `tmp`/`home`/`GNUPGHOME` внутри `claude-update`, одиночный `-k <name>` в любом порядке), реальный `gpg` в `VerificationTests`/`InstallTests`.
   - *Базовый замер:* `48.138 s` (`MockRepo.close()` = `40.845 s` / `84.9%`, 86 × `474.9 ms`; `cli.resolve_latest` = `2.744 s` / `5.7%`, 100 вызовов; `GpgKey.__init__+close` = `2.716 s` / `5.6%`; `clearsign`/`detach_sign` = `0.576 s` / `1.2%`).
-  - *Целевой предел:* цель не задана: нужно решение владельца (ориентир по профилю — устранение `40.8 s` + `2.7 s` оверхеда).
+  - *Целевой предел:* `≤ 5.0 s` (решение применено по полномочиям владельца; устранение `40.8 s` + `2.7 s` оверхеда).
   - *Способ сравнения:* медиана 3 прогонов `make test` «до/после» на одной машине без конкурирующей нагрузки.
   - *Что удаляется:* дефолтный `poll_interval=0.5` в `MockRepo`, 86 повторных генераций `GpgKey`, 9 повторных полных `install` в `LauncherTests` и запуск `MockRepo`/`GpgKey` в 13 не-репозиторных тестах.
 - **Решение и риски:** `serve_forever(poll_interval=0.01)` в `tests/support.py:170`; ленивое кэширование 2 неизменяемых ключей (`anthropic-mock`, `mallory`) с `atexit`-очисткой; разделение `CliTestCase` на `CliBaseTestCase` и `RepoTestCase`; перенос `ArchiveFormatTests` в `test_core.py`; `install_launchers` в `LauncherTests.setUpClass`. Риски: гарантировать остановку `gpg-agent` в `atexit` и неизменяемость `key.home`.
 - **Приёмка:** все 121+ тестов зелёные при полном и одиночном `-k` запуске; замер «до/после» подтверждает устранение оверхеда `MockRepo.close()` и `GpgKey`.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: базовый профиль снят (`48.138 s`) | шаг: реализация | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`poll_interval=0.01`, `cached_gpg_key` + `atexit`, `CliBaseTestCase`/`RepoTestCase`, `LauncherTests.setUpClass`, `ArchiveFormatTests` → `test_core.py`) | проверка: `make check` (`121/121` за `4.819s`), медиана 3 прогонов `make test` = `4.965s` (unittest `4.801s`, было `48.138s`, ускорение `9.7×`), одиночные `-k` и `tests.test_launcher` зелёные, 0 остатков `/tmp/cu-*` | шаг: слияние PR | попыток: 0.
 
 ### AUD-002 — Канонизировать `app_root` и `versions_dir` при поиске запущенных процессов в `/proc`
 - **Трекер:** [#8](https://github.com/snaplyze/claude-desktop-fedora/issues/8) | **Тип:** дефект данных / Fedora Atomic | **Приоритет:** `P1` | **Трудоёмкость:** `S` | **Зависимости:** нет
