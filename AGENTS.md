@@ -1,5 +1,21 @@
 # AGENTS.md
 
+## Сведения о проекте
+
+- Назначение и пользователи: локальный пользовательский установщик и обновлятор официального Claude Desktop от Anthropic для Fedora (включая Atomic-редакции) без root, наслоения пакетов и переупаковки бинарников.
+- Команды (подтверждены запуском): быстрый сигнал — `make lint` (~0.2 с: `py_compile`, `ruff check .`, `shellcheck -S info install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`) и один тест `python3 -m unittest discover -s tests -k <name> -v` (~0.1 с); полная обязательная проверка — `make check` (~48 с: `make lint` + 121 офлайн-тест `unittest`; CI проверяет Python 3.10–3.14).
+- Неочевидные соглашения и инварианты: цепочка доверия закреплена по `KEY_FINGERPRINT` в коде без переопределения через env/флаги (только `Upstream` в тестах); только HTTPS и редиректы на HTTPS; для правок безопасности тест должен доказать падение при сломанной проверке; без новых runtime-зависимостей (только stdlib Python 3.10+ и `gpg`); путь к репозиторию может содержать кириллицу — всегда брать пути в кавычки в shell.
+- Ловушки: тест `test_no_leftovers_from_the_template` запрещает упоминать имя проекта-шаблона во всех файлах репозитория кроме `NOTICE.md`, `LICENSE` и самого теста; `VERSION` в `claude-update` обязан совпадать с последней датированной секцией `CHANGELOG.md`; нельзя запускать `claude-update install/timer/uninstall` против реального `$HOME` (использовать `HOME=$(mktemp -d)` или тесты; `systemctl --user` всегда обращается к реальной сессии); о поведении upstream Anthropic не гадать — замерять и фиксировать в `docs/UPSTREAM-NOTES.md`.
+- Место плана: `docs/PROGRESS.md` (состояние по фазам; архитектура и цепочка доверия — в `docs/ARCHITECTURE.md`).
+- CI (обнаружено, 2026-12-05): hosted (`ubuntu-latest`; self-hosted раннеров репозитория нет, владелец — личный аккаунт без организации; `.github/workflows/ci.yml` запускает `make lint` на Python 3.14 и `make test` на Python 3.10–3.14).
+- Оркестрация (обнаружено, 2026-12-05): встроенные подагенты (в проекте ролей и расширений нет; в пользовательской области, недоступной другим участникам: `agy` — встроенные подагенты `research`/`self`/`browser`, `define_subagent`, `run_workflow`, плагин `swarm` и глобальные навыки; `opencode` — встроенные подагенты `general`/`explore`, `subagent_depth=2` и глобальные навыки).
+- Оркестрация (владелец): использовать доступных подагентов среды, без них работать самому.
+- Доступ (обнаружено, 2026-12-05): полный неинтерактивный в области пользователя (в проекте настроек клиентов нет; `agy` — `toolPermission=always-proceed`, `agentMode=accept-edits`, `allowNonWorkspaceAccess=true`, `artifactReviewPolicy=always-proceed`, `permissions.allow=*`; `opencode` — пользовательские `permissions` `allow=*`, `cli.json` `session.permissions=autoaccept` и обёртка `opencode-full` с `--auto`); секреты: чтение не ограничено, область пользователя (в `agy` нет `deny`/`ask` и чтение фиктивного `.env`-файла прошло; в `opencode` правила `read *.env` и `read *.env.*` разрешены после базовых `ask`).
+- Доступ (владелец): полный неинтерактивный доступ ко всему, включая секреты, в области пользователя (не записывая в проект); режим только флагом — через пользовательскую обёртку.
+- Решения и исключения владельца: вне прямого поручения на публикацию не выполнять `git push`, тегирование, публикацию релизов и запись на GitHub; в `opencode` глобально запрещён платный инструмент `exa_agent_run` (`deny` в пользовательской конфигурации).
+
+---
+
 User-local installer and updater for Anthropic's official Claude Desktop on Fedora
 (including Atomic desktops). No root, no layering, nothing redistributed.
 
