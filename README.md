@@ -203,7 +203,7 @@ Installing enables `claude-update.timer` (once daily via `systemd --user`).
 
 Claude Desktop itself requires **nothing outside `$HOME`** on Silverblue, Kinoite, and Bazzite.
 
-Anthropic's **Cowork** feature runs a local VM and requires `qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, the `vhost_vsock` kernel module, and `kvm` group membership (`x86_64` only):
+Anthropic's **Cowork** feature runs a local VM and requires `qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, the `vhost_vsock` kernel module, and read/write access to `/dev/kvm` (granted by udev by default on Fedora; otherwise `kvm` group membership) (`x86_64` only):
 
 ```bash
 claude-update cowork --dry-run   # inspect commands first
@@ -211,7 +211,7 @@ claude-update cowork             # guided setup
 ```
 
 > [!TIP]
-> On Fedora Atomic systems (`/run/ostree-booted`), `claude-update cowork` never invokes `dnf` or `sudo` — it detects Atomic automatically and prints the exact `rpm-ostree install`, `vhost_vsock`, and `usermod` commands to run before rebooting.
+> On Fedora Atomic systems (`/run/ostree-booted`), `claude-update cowork` never invokes `dnf` or `sudo` — it detects Atomic automatically and prints the exact `rpm-ostree install`, `vhost_vsock`, and (when needed) `usermod` commands to run before rebooting.
 
 ---
 

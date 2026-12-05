@@ -139,7 +139,7 @@ claude-update verify-upstream --download
 | `claude-update doctor` | Проверить `PATH`, keyring, трей, требования Cowork и подсказать исправления |
 | `claude-update timer [enable\|disable\|status]` | Управление ежедневным пользовательским таймером systemd |
 | `claude-update config [--auto-update on\|off]` | Просмотр настроек или включение/отключение автоматической установки обновлений |
-| `claude-update cowork [--dry-run] [-y]` | Настройка зависимостей Cowork VM (`qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, группа `kvm`) |
+| `claude-update cowork [--dry-run] [-y]` | Настройка зависимостей Cowork VM (`qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, доступ к `/dev/kvm`) |
 | `claude-update self-update` | Обновить сам `claude-update` из GitHub Releases (с проверкой `SHA256SUMS`) |
 | `claude-update verify-upstream [--download]` | Проверить подписанный индекс Anthropic (и раскладку `.deb` с `--download`) |
 | `claude-update uninstall` | Удалить установленные файлы (`--self` / `--purge` удалит и `claude-update`; `--dry-run`, `-y`) |
@@ -203,7 +203,7 @@ claude-update verify-upstream --download
 
 Самому приложению Claude Desktop на Silverblue, Kinoite и Bazzite **ничего за пределами `$HOME` не нужно**.
 
-Функция **Cowork** запускает локальную виртуальную машину и требует `qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, модуль ядра `vhost_vsock` и участие в группе `kvm` (только `x86_64`):
+Функция **Cowork** запускает локальную виртуальную машину и требует `qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, модуль ядра `vhost_vsock` и доступ на чтение/запись к `/dev/kvm` (в Fedora выдаётся udev по умолчанию; иначе — участие в группе `kvm`) (только `x86_64`):
 
 ```bash
 claude-update cowork --dry-run   # сначала посмотреть команды
@@ -211,7 +211,7 @@ claude-update cowork             # пошаговая настройка
 ```
 
 > [!TIP]
-> На системах Fedora Atomic (`/run/ostree-booted`) команда `claude-update cowork` никогда не запускает `dnf` или `sudo` — она автоматически определяет Atomic и печатает точные команды `rpm-ostree install`, `vhost_vsock` и `usermod` перед перезагрузкой.
+> На системах Fedora Atomic (`/run/ostree-booted`) команда `claude-update cowork` никогда не запускает `dnf` или `sudo` — она автоматически определяет Atomic и печатает точные команды `rpm-ostree install`, `vhost_vsock` и (при необходимости) `usermod` перед перезагрузкой.
 
 ---
 

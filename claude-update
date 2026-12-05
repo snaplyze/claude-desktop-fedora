@@ -2712,9 +2712,13 @@ def _current_user() -> str:
         return str(os.getuid())
 
 
-def cowork_steps() -> list[tuple[str, list[str]]]:
-    user = _current_user()
-    return [
+def _device_accessible(path: Path) -> bool:
+    """Return True when the current user has read+write access to a device node."""
+    return os.access(path, os.R_OK | os.W_OK)
+
+
+def cowork_steps(*, include_kvm_group: bool = True) -> list[tuple[str, list[str]]]:
+    steps: list[tuple[str, list[str]]] = [
         (
             "install QEMU, UEFI firmware and virtiofsd",
             ["sudo", "dnf", "install", "-y", *COWORK_PACKAGES],
@@ -2724,16 +2728,24 @@ def cowork_steps() -> list[tuple[str, list[str]]]:
             ["sudo", "sh", "-c", "echo vhost_vsock > /etc/modules-load.d/vhost_vsock.conf"],
         ),
         ("load vhost_vsock now", ["sudo", "modprobe", "vhost_vsock"]),
-        (f"add {user} to the kvm group", ["sudo", "usermod", "-aG", "kvm", user]),
     ]
+    if include_kvm_group:
+        user = _current_user()
+        steps.append((f"add {user} to the kvm group", ["sudo", "usermod", "-aG", "kvm", user]))
+    return steps
 
 
 def cmd_cowork(ctx: Ctx, *, dry_run: bool, assume_yes: bool) -> int:
     if platform.machine() != "x86_64":
         raise UpdateError("Cowork setup is only implemented for x86_64")
-    if not Path("/dev/kvm").exists():
+    kvm = Path("/dev/kvm")
+    if not kvm.exists():
         raise UpdateError("/dev/kvm is missing: enable SVM or VT-x virtualization in your BIOS")
-    steps = cowork_steps()
+    vsock = Path("/dev/vhost-vsock")
+    need_kvm_group = not _device_accessible(kvm) or (
+        vsock.exists() and not _device_accessible(vsock)
+    )
+    steps = cowork_steps(include_kvm_group=need_kvm_group)
     if is_atomic():
         ctx.say(
             "This is a Fedora Atomic system: packages have to be layered, which needs a reboot."
@@ -2742,7 +2754,7 @@ def cmd_cowork(ctx: Ctx, *, dry_run: bool, assume_yes: bool) -> int:
         ctx.say(f"  rpm-ostree install {' '.join(COWORK_PACKAGES)}")
         for _, cmd in steps[1:]:
             ctx.say("  " + shlex.join(cmd))
-        ctx.say("Then reboot and log out and in again.")
+        ctx.say("Then reboot and log out and in again." if need_kvm_group else "Then reboot.")
         return 0
     if dry_run:
         for label, cmd in steps:
@@ -2758,7 +2770,11 @@ def cmd_cowork(ctx: Ctx, *, dry_run: bool, assume_yes: bool) -> int:
             raise UpdateError(f"{cmd[0]} is required for Cowork setup but was not found") from exc
         if rc != 0:
             raise UpdateError(f"step failed: {shlex.join(cmd)}")
-    ctx.log("Cowork prerequisites are ready: log out and in, then restart Claude Desktop")
+    ctx.log(
+        "Cowork prerequisites are ready: log out and in, then restart Claude Desktop"
+        if need_kvm_group
+        else "Cowork prerequisites are ready: restart Claude Desktop"
+    )
     return 0
 
 
@@ -2935,24 +2951,70 @@ def cmd_doctor(ctx: Ctx) -> int:
         )
 
     ctx.say("Cowork")
+    in_kvm_group_cache: bool | None = None
+
+    def _in_kvm_group() -> bool:
+        nonlocal in_kvm_group_cache
+        if in_kvm_group_cache is None:
+            in_kvm_group_cache = "kvm" in run_command(["id", "-nG"], timeout=15).stdout.split()
+        return in_kvm_group_cache
+
+    kvm = Path("/dev/kvm")
+    kvm_exists = kvm.exists()
     probe(
-        Path("/dev/kvm").exists(),
+        kvm_exists,
         "/dev/kvm",
         "/dev/kvm is missing",
         "enable SVM or VT-x in your BIOS",
     )
-    probe(
-        "kvm" in run_command(["id", "-nG"], timeout=15).stdout.split(),
-        "in the kvm group",
-        "not in the kvm group",
-        f"{NAME} cowork, then log out and in",
-    )
-    probe(
-        Path("/dev/vhost-vsock").exists(),
-        "/dev/vhost-vsock",
-        "vhost_vsock is not loaded",
-        f"{NAME} cowork",
-    )
+    if kvm_exists and _device_accessible(kvm):
+        probe(True, "/dev/kvm access", "", "")
+    elif kvm_exists:
+        if _in_kvm_group():
+            probe(
+                False,
+                "",
+                "/dev/kvm is not readable/writable (even though in the kvm group)",
+                "check udev permissions on /dev/kvm",
+            )
+        else:
+            probe(
+                False,
+                "",
+                "no access to /dev/kvm (not in the kvm group)",
+                f"{NAME} cowork, then log out and in",
+            )
+    else:
+        probe(
+            _in_kvm_group(),
+            "in the kvm group",
+            "not in the kvm group",
+            f"{NAME} cowork, then log out and in",
+        )
+    vsock = Path("/dev/vhost-vsock")
+    if not vsock.exists():
+        probe(
+            False,
+            "/dev/vhost-vsock",
+            "vhost_vsock is not loaded",
+            f"{NAME} cowork",
+        )
+    elif _device_accessible(vsock):
+        probe(True, "/dev/vhost-vsock", "", "")
+    elif _in_kvm_group():
+        probe(
+            False,
+            "",
+            "/dev/vhost-vsock is not readable/writable (even though in the kvm group)",
+            "check udev permissions on /dev/vhost-vsock",
+        )
+    else:
+        probe(
+            False,
+            "",
+            "/dev/vhost-vsock is not readable/writable",
+            f"{NAME} cowork, then log out and in",
+        )
     probe(have("qemu-system-x86_64"), "QEMU", "QEMU is missing", f"{NAME} cowork")
     probe(
         Path("/usr/share/OVMF/OVMF_CODE.fd").exists()
