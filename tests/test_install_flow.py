@@ -83,6 +83,7 @@ class InstallTests(RepoTestCase):
         service = (self.paths.unit_dir / "claude-update.service").read_text()
         self.assertIn(f"ExecStart={self.paths.cli} background-check", service)
         self.assertIn("SuccessExitStatus=75", service)
+        self.assertIn("TimeoutStartSec=30m", service)
         timer = (self.paths.unit_dir / "claude-update.timer").read_text()
         self.assertIn("OnCalendar=daily", timer)
         self.assertIn("Persistent=true", timer)
@@ -440,6 +441,80 @@ class VerificationTests(RepoTestCase):
         inrelease.write_text("tampered inline release\n")
         self.assertRejected("InRelease")
 
+    def test_packages_gz_is_preferred_verified_and_capped(self) -> None:
+        import gzip
+
+        self.repo.publish_gz = True
+        self.repo.publish("1.0.0")
+        self.repo.requested_paths.clear()
+        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        self.assertTrue(
+            any(p.endswith("/Packages.gz") for p in self.repo.requested_paths),
+            self.repo.requested_paths,
+        )
+        self.assertFalse(
+            any(p.endswith("/Packages") for p in self.repo.requested_paths),
+            self.repo.requested_paths,
+        )
+
+        # Tampered Packages.gz must fail checksum verification.
+        self.repo.tamper_packages_gz = True
+        self.repo.publish("1.1.0")
+        self.err.truncate(0)
+        self.err.seek(0)
+        self.assertEqual(self.main("update"), 1)
+        self.assertIn("Packages index checksum mismatch", self.err.getvalue())
+
+        # Gzip bomb exceeding MAX_TEXT_BYTES must abort with UpdateError.
+        self.repo.tamper_packages_gz = False
+        self.repo.publish("1.2.0")
+        bomb_plain = b"A" * 100_000
+        bomb_gz = gzip.compress(bomb_plain)
+        pdir = self.repo.root / "dists/stable/main" / f"binary-{self.repo.arch}"
+        (pdir / "Packages.gz").write_bytes(bomb_gz)
+        import hashlib
+
+        rel = (
+            "Origin: Mock\nSuite: stable\n"
+            f"Valid-Until: {self.repo.valid_until}\n"
+            "SHA256:\n"
+            f" {hashlib.sha256(bomb_gz).hexdigest()} {len(bomb_gz)} "
+            f"main/binary-{self.repo.arch}/Packages.gz\n"
+        )
+        (self.repo.root / "dists/stable/InRelease").write_text(self.key.clearsign(rel))
+        self.err.truncate(0)
+        self.err.seek(0)
+        with mock.patch.object(cli, "MAX_TEXT_BYTES", 4096):
+            self.assertEqual(self.main("update"), 1)
+        self.assertIn("unreasonable size", self.err.getvalue())
+
+        # Corrupt gzip with matching signed SHA-256 -> UpdateError (no silent fallback).
+        corrupt_gz = b"\x1f\x8bnot-valid-gzip"
+        (pdir / "Packages.gz").write_bytes(corrupt_gz)
+        rel_corrupt = (
+            "Origin: Mock\nSuite: stable\n"
+            f"Valid-Until: {self.repo.valid_until}\n"
+            "SHA256:\n"
+            f" {hashlib.sha256(corrupt_gz).hexdigest()} {len(corrupt_gz)} "
+            f"main/binary-{self.repo.arch}/Packages.gz\n"
+            f" {hashlib.sha256((pdir / 'Packages').read_bytes()).hexdigest()} "
+            f"{(pdir / 'Packages').stat().st_size} main/binary-{self.repo.arch}/Packages\n"
+        )
+        (self.repo.root / "dists/stable/InRelease").write_text(self.key.clearsign(rel_corrupt))
+        self.err.truncate(0)
+        self.err.seek(0)
+        self.assertEqual(self.main("update"), 1)
+        self.assertIn("could not unpack", self.err.getvalue())
+
+        # Missing Packages.gz (HTTP 404) falls back to signed plain Packages.
+        self.repo.publish("1.3.0")
+        (pdir / "Packages.gz").unlink()
+        self.repo.requested_paths.clear()
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        self.assertEqual(cli.installed_version(self.paths), "1.3.0")
+        self.assertTrue(any(p.endswith("/Packages.gz") for p in self.repo.requested_paths))
+        self.assertTrue(any(p.endswith("/Packages") for p in self.repo.requested_paths))
+
 
 class CheckAndStatusTests(RepoTestCase):
     def test_check_exit_codes(self) -> None:
@@ -704,8 +779,8 @@ class BackgroundCheckTests(RepoTestCase):
         # Concurrent update completing during fetch_latest -> no stale notification.
         real_fetch = cli.fetch_latest
 
-        def fetch_then_update(ctx):
-            pkg = real_fetch(ctx)
+        def fetch_then_update(ctx, **kwargs):
+            pkg = real_fetch(ctx, **kwargs)
             self.main("update")
             self.tools.calls.clear()
             return pkg

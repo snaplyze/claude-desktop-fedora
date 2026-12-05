@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import functools
+import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -192,8 +193,27 @@ class MockRepo:
         self.arch = cli.deb_arch()
         self.signer = key
         self.detached_release = False
-        handler = functools.partial(_QuietHandler, directory=str(self.root))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.publish_gz = False
+        self.tamper_packages_gz = False
+        self.requested_paths: list[str] = []
+        requested = self.requested_paths
+
+        class RecordingHandler(_QuietHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self) -> None:  # noqa: N802
+                requested.append(self.path)
+                super().do_GET()
+
+        class QuietRepoServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, request, client_address) -> None:
+                pass
+
+        handler = functools.partial(RecordingHandler, directory=str(self.root))
+        self.server = QuietRepoServer(("127.0.0.1", 0), handler)
         self.thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         )
@@ -257,12 +277,30 @@ class MockRepo:
         pdir = self.root / "dists/stable/main" / f"binary-{self.arch}"
         pdir.mkdir(parents=True, exist_ok=True)
         data = packages.encode()
-        (pdir / "Packages").write_bytes(data + (b"# tampered\n" if tamper_packages else b""))
+        if tamper_packages and data:
+            # Same size, different content: only the checksum can catch this.
+            (pdir / "Packages").write_bytes(data[:-1] + bytes([data[-1] ^ 0xFF]))
+        else:
+            (pdir / "Packages").write_bytes(data)
+        sha_lines = [
+            f" {hashlib.sha256(data).hexdigest()} {len(data)} main/binary-{self.arch}/Packages\n"
+        ]
+        if self.publish_gz:
+            gz_data = gzip.compress(data)
+            if self.tamper_packages_gz and gz_data:
+                (pdir / "Packages.gz").write_bytes(gz_data[:-1] + bytes([gz_data[-1] ^ 0xFF]))
+            else:
+                (pdir / "Packages.gz").write_bytes(gz_data)
+            sha_lines.append(
+                f" {hashlib.sha256(gz_data).hexdigest()} {len(gz_data)} "
+                f"main/binary-{self.arch}/Packages.gz\n"
+            )
+        else:
+            (pdir / "Packages.gz").unlink(missing_ok=True)
         release = (
             "Origin: Mock\nSuite: stable\n"
             f"Valid-Until: {self.valid_until}\n"
-            "SHA256:\n"
-            f" {hashlib.sha256(data).hexdigest()} {len(data)} main/binary-{self.arch}/Packages\n"
+            "SHA256:\n" + "".join(sha_lines)
         )
         dists = self.root / "dists/stable"
         for name in ("InRelease", "Release", "Release.gpg"):
