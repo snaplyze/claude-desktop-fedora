@@ -736,6 +736,45 @@ class HttpTests(unittest.TestCase):
             self.assertNotIsInstance(cm_chunked.exception, cli.NetworkError)
             self.assertFalse(dest_chunked.exists())
 
+    def test_resolve_redirect_uses_head_and_reuses_keepalive(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        methods: list[tuple[str, str]] = []
+        connections = 0
+
+        class HeadHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def setup(self) -> None:
+                nonlocal connections
+                connections += 1
+                super().setup()
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                methods.append(("HEAD", self.path))
+                if self.path == "/latest":
+                    self.send_response(302)
+                    self.send_header("Location", "/tag/v1.2.3")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "999999")
+                    self.end_headers()
+
+        base = self._start_server(HeadHandler)
+        with cli.HttpSession() as session:
+            final = session.resolve_redirect(f"{base}/latest", allow_insecure=True)
+            self.assertEqual(final, f"{base}/tag/v1.2.3")
+            final2 = session.resolve_redirect(f"{base}/latest", allow_insecure=True)
+            self.assertEqual(final2, f"{base}/tag/v1.2.3")
+        self.assertEqual(methods, [("HEAD", "/latest"), ("HEAD", "/tag/v1.2.3")] * 2)
+        self.assertEqual(connections, 1)
+
 
 class GpgSignatureTests(unittest.TestCase):
     def test_expired_revoked_and_mismatched_key_signatures_are_rejected(self) -> None:

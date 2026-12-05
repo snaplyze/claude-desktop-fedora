@@ -36,6 +36,11 @@ for arg in "$@"; do
     esac
 done
 
+if [[ "${EUID:-}" == "0" ]] || { command -v id >/dev/null 2>&1 && [[ "$(id -u 2>/dev/null || true)" == "0" ]]; }; then
+    echo "Error: run this as your normal user, not as root." >&2
+    exit 1
+fi
+
 if ! command -v python3 >/dev/null 2>&1; then
     echo "Error: python3 is required to run claude-update." >&2
     exit 1
@@ -105,7 +110,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
 fi
 
 SOURCE_CLI=""
-if [[ -z "$BASE_URL" && -n "$SCRIPT_DIR" ]] && is_trusted_local_cli "$SCRIPT_DIR/claude-update" "$SCRIPT_DIR"; then
+if [[ -z "$BASE_URL" && -z "${CLAUDE_UPDATE_RELEASE_REPO:-}" && -n "$SCRIPT_DIR" ]] && is_trusted_local_cli "$SCRIPT_DIR/claude-update" "$SCRIPT_DIR"; then
     SOURCE_CLI="$SCRIPT_DIR/claude-update"
 else
     for tool in curl sha256sum; do
@@ -128,7 +133,7 @@ else
 
     if [[ -z "$BASE_URL" ]]; then
         latest_url="https://github.com/${REPO}/releases/latest"
-        effective_url="$(curl "${curl_opts[@]}" -o /dev/null -w '%{url_effective}' -- "$latest_url")"
+        effective_url="$(curl "${curl_opts[@]}" -I -o /dev/null -w '%{url_effective}' -- "$latest_url")"
         effective_url="${effective_url%%#*}"
         effective_url="${effective_url%%\?*}"
         while [[ "$effective_url" == */ ]]; do
@@ -174,24 +179,24 @@ else
     SOURCE_CLI="$TMP_DIR/claude-update"
 fi
 
-if [[ "$DRY_RUN" -eq 1 ]]; then
-    if [[ -x "$SOURCE_CLI" ]]; then
-        "$SOURCE_CLI" install "$@"
-    else
-        python3 "$SOURCE_CLI" install "$@"
-    fi
+if [[ -x "$SOURCE_CLI" ]]; then
+    "$SOURCE_CLI" install "$@"
 else
+    python3 "$SOURCE_CLI" install "$@"
+fi
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
     TARGET_DIR="$HOME/.local/bin"
     TARGET_CLI="$TARGET_DIR/claude-update"
     mkdir -p -- "$TARGET_DIR"
 
-    if [[ ! "$SOURCE_CLI" -ef "$TARGET_CLI" ]]; then
+    if [[ ! -x "$TARGET_CLI" || -L "$TARGET_CLI" ]] || {
+        [[ ! "$SOURCE_CLI" -ef "$TARGET_CLI" ]] && ! cmp -s -- "$SOURCE_CLI" "$TARGET_CLI" 2>/dev/null
+    }; then
         STAGE_CLI="$(mktemp -- "$TARGET_DIR/.claude-update.tmp.XXXXXX")"
         cp -- "$SOURCE_CLI" "$STAGE_CLI"
         chmod 0755 -- "$STAGE_CLI"
         mv -fT -- "$STAGE_CLI" "$TARGET_CLI"
         STAGE_CLI=""
     fi
-
-    "$TARGET_CLI" install "$@"
 fi

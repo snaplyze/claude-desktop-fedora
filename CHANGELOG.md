@@ -19,6 +19,9 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - Match dark-theme output in the `claude-desktop` launcher with POSIX `case`
   (removing the `grep` subprocess) and skip rewriting unchanged integration
   files or rebuilding unchanged desktop/MIME/icon caches on `update`.
+- Resolve `/releases/latest` via `HEAD` (`curl -fsSLI` / `HttpSession.resolve_redirect`)
+  in `install.sh`, `uninstall.sh`, and `claude-update self-update`, and download
+  `SHA256SUMS` first in `self-update` so no-op runs make only a single request.
 
 ### Fixed
 
@@ -64,6 +67,13 @@ and this project follows [Semantic Versioning](https://semver.org/).
   helpers; treat Debian-equivalent versions (`compare_versions == 0`) as up to
   date; clean up temporary symlinks on failure; and report missing `sudo` in
   `cowork` cleanly without a traceback.
+- Make `install.sh` and `uninstall.sh` respect `CLAUDE_UPDATE_RELEASE_REPO` over
+  local clones, reject root early in `install.sh`, and avoid overwriting
+  `~/.local/bin/claude-update` before installation succeeds.
+- Harden `self-update`: validate `CLAUDE_UPDATE_RELEASE_BASE_URL` (rejecting
+  query strings, fragments, whitespace, and credentials), pin the GitHub release
+  tag before downloading `SHA256SUMS` and `claude-update`, serialize under
+  `locked()`, and write verified raw bytes atomically.
 
 ## [0.1.0] - 2026-12-05
 

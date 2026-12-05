@@ -96,7 +96,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
 fi
 
 CLI_PATH=""
-if [[ -z "${CLAUDE_UPDATE_RELEASE_BASE_URL:-}" ]]; then
+if [[ -z "${CLAUDE_UPDATE_RELEASE_BASE_URL:-}" && -z "${CLAUDE_UPDATE_RELEASE_REPO:-}" ]]; then
     if [[ -f "$HOME/.local/bin/claude-update" ]]; then
         CLI_PATH="$HOME/.local/bin/claude-update"
     elif [[ -n "$SCRIPT_DIR" ]] && is_trusted_local_cli "$SCRIPT_DIR/claude-update" "$SCRIPT_DIR"; then
@@ -127,7 +127,7 @@ if [[ -z "$CLI_PATH" ]]; then
 
     if [[ -z "$BASE_URL" ]]; then
         latest_url="https://github.com/${REPO}/releases/latest"
-        effective_url="$(curl "${curl_opts[@]}" -o /dev/null -w '%{url_effective}' -- "$latest_url")"
+        effective_url="$(curl "${curl_opts[@]}" -I -o /dev/null -w '%{url_effective}' -- "$latest_url")"
         effective_url="${effective_url%%#*}"
         effective_url="${effective_url%%\?*}"
         while [[ "$effective_url" == */ ]]; do

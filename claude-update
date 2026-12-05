@@ -410,7 +410,10 @@ class HttpSession:
     def _validate_url(
         url: str, *, allow_insecure: bool, redirected: bool = False
     ) -> urllib.parse.SplitResult:
-        parts = urllib.parse.urlsplit(url)
+        try:
+            parts = urllib.parse.urlsplit(url)
+        except ValueError as exc:
+            raise UpdateError(f"invalid download URL: {url}") from exc
         scheme = parts.scheme.lower()
         if scheme != "https" and not (allow_insecure and scheme == "http"):
             if redirected:
@@ -545,23 +548,16 @@ class HttpSession:
             pass
         self._drop_conn(key, resp)
 
-    def get(
+    def _open_response(
         self,
+        method: str,
         url: str,
-        dest: Path,
         *,
-        max_bytes: int,
-        allow_insecure: bool = False,
-        expected_size: int | None = None,
-        timeout: float = 30,
-        total_timeout: float | None = None,
-    ) -> str:
-        """Download url to dest and return its SHA-256. HTTPS only, size and time capped."""
-        overall = total_timeout if total_timeout is not None else max(timeout * 10, 300.0)
-        deadline = time.monotonic() + overall
+        allow_insecure: bool,
+        timeout: float,
+        deadline: float,
+    ) -> tuple[str, tuple[str, str, int], _ConnEntry, http.client.HTTPResponse]:
         current_url = url
-        byte_limit = min(max_bytes, expected_size) if expected_size is not None else max_bytes
-
         for redirects in range(MAX_REDIRECTS + 1):
             parts = self._validate_url(
                 current_url, allow_insecure=allow_insecure, redirected=redirects > 0
@@ -590,7 +586,7 @@ class HttpSession:
                     if entry.proxy_auth:
                         headers["Proxy-Authorization"] = entry.proxy_auth
                 try:
-                    entry.conn.request("GET", req_target, headers=headers)
+                    entry.conn.request(method, req_target, headers=headers)
                     resp = entry.conn.getresponse()
                     break
                 except (
@@ -627,93 +623,131 @@ class HttpSession:
                     f"download failed: {current_url}: HTTP Error {status}: {reason}",
                     status=status,
                 )
-
-            raw_length = resp.getheader("Content-Length")
-            if resp.chunked and raw_length is not None:
-                self._drop_conn(key, resp)
-                raise UpdateError(f"{current_url}: conflicting Content-Length and Transfer-Encoding")
-            declared: int | None = None
-            if raw_length is not None:
-                length_s = raw_length.strip()
-                declared = _parse_ascii_uint(length_s)
-                if declared is None:
-                    self._drop_conn(key, resp)
-                    raise UpdateError(f"{current_url}: invalid Content-Length {raw_length!r}")
-                if declared > max_bytes:
-                    self._drop_conn(key, resp)
-                    raise UpdateError(
-                        f"{current_url} is larger than the allowed {human_size(max_bytes)}"
-                    )
-                if expected_size is not None and declared != expected_size:
-                    self._drop_conn(key, resp)
-                    raise UpdateError(
-                        f"{current_url}: expected {expected_size} bytes, got {declared}"
-                    )
-
-            digest = hashlib.sha256()
-            total = 0
-            try:
-                with open(dest, "wb") as fh:
-                    while True:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            self._drop_conn(key, resp)
-                            raise NetworkError(f"download failed: {current_url}: timed out")
-                        sock = self._live_sock(entry.conn, resp)
-                        if sock is not None:
-                            with contextlib.suppress(OSError):
-                                sock.settimeout(min(timeout, remaining))
-                        read_size = min(1 << 20, max(1, byte_limit - total + 1))
-                        try:
-                            chunk = resp.read1(read_size)
-                        except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
-                            self._drop_conn(key, resp)
-                            raise NetworkError(f"download failed: {current_url}: {exc}") from exc
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > byte_limit:
-                            self._drop_conn(key, resp)
-                            if total > max_bytes:
-                                raise UpdateError(
-                                    f"{current_url} is larger than the allowed "
-                                    f"{human_size(max_bytes)}"
-                                )
-                            raise UpdateError(
-                                f"{current_url}: expected {expected_size} bytes, got more"
-                            )
-                        digest.update(chunk)
-                        fh.write(chunk)
-            except OSError as exc:
-                self._drop_conn(key, resp)
-                with contextlib.suppress(OSError):
-                    dest.unlink()
-                raise UpdateError(f"could not write {dest}: {exc}") from exc
-            except BaseException:
-                self._drop_conn(key, resp)
-                with contextlib.suppress(OSError):
-                    dest.unlink()
-                raise
-
-            if declared is not None and total < declared:
-                self._drop_conn(key, resp)
-                with contextlib.suppress(OSError):
-                    dest.unlink()
-                raise NetworkError(
-                    f"download failed: {current_url}: truncated response "
-                    f"({total} of {declared} bytes)"
-                )
-            if resp.will_close or not (resp.isclosed() or resp.length == 0):
-                self._drop_conn(key, resp)
-            else:
-                resp.close()
-            if expected_size is not None and total != expected_size:
-                with contextlib.suppress(OSError):
-                    dest.unlink()
-                raise UpdateError(f"{current_url}: expected {expected_size} bytes, got {total}")
-            return digest.hexdigest()
+            return current_url, key, entry, resp
 
         raise NetworkError(f"download failed: {url}: too many redirects")
+
+    def resolve_redirect(
+        self,
+        url: str,
+        *,
+        allow_insecure: bool = False,
+        timeout: float = 30,
+        total_timeout: float | None = None,
+    ) -> str:
+        """Resolve redirects via HEAD without downloading response bodies."""
+        overall = total_timeout if total_timeout is not None else max(timeout * 4, 60.0)
+        deadline = time.monotonic() + overall
+        final_url, key, entry, resp = self._open_response(
+            "HEAD", url, allow_insecure=allow_insecure, timeout=timeout, deadline=deadline
+        )
+        self._drain_or_drop(key, entry.conn, resp, timeout=timeout, deadline=deadline)
+        return final_url
+
+    def get(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        max_bytes: int,
+        allow_insecure: bool = False,
+        expected_size: int | None = None,
+        timeout: float = 30,
+        total_timeout: float | None = None,
+    ) -> str:
+        """Download url to dest and return its SHA-256. HTTPS only, size and time capped."""
+        overall = total_timeout if total_timeout is not None else max(timeout * 10, 300.0)
+        deadline = time.monotonic() + overall
+        byte_limit = min(max_bytes, expected_size) if expected_size is not None else max_bytes
+
+        current_url, key, entry, resp = self._open_response(
+            "GET", url, allow_insecure=allow_insecure, timeout=timeout, deadline=deadline
+        )
+
+        raw_length = resp.getheader("Content-Length")
+        if resp.chunked and raw_length is not None:
+            self._drop_conn(key, resp)
+            raise UpdateError(f"{current_url}: conflicting Content-Length and Transfer-Encoding")
+        declared: int | None = None
+        if raw_length is not None:
+            length_s = raw_length.strip()
+            declared = _parse_ascii_uint(length_s)
+            if declared is None:
+                self._drop_conn(key, resp)
+                raise UpdateError(f"{current_url}: invalid Content-Length {raw_length!r}")
+            if declared > max_bytes:
+                self._drop_conn(key, resp)
+                raise UpdateError(
+                    f"{current_url} is larger than the allowed {human_size(max_bytes)}"
+                )
+            if expected_size is not None and declared != expected_size:
+                self._drop_conn(key, resp)
+                raise UpdateError(
+                    f"{current_url}: expected {expected_size} bytes, got {declared}"
+                )
+
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with open(dest, "wb") as fh:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._drop_conn(key, resp)
+                        raise NetworkError(f"download failed: {current_url}: timed out")
+                    sock = self._live_sock(entry.conn, resp)
+                    if sock is not None:
+                        with contextlib.suppress(OSError):
+                            sock.settimeout(min(timeout, remaining))
+                    read_size = min(1 << 20, max(1, byte_limit - total + 1))
+                    try:
+                        chunk = resp.read1(read_size)
+                    except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
+                        self._drop_conn(key, resp)
+                        raise NetworkError(f"download failed: {current_url}: {exc}") from exc
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > byte_limit:
+                        self._drop_conn(key, resp)
+                        if total > max_bytes:
+                            raise UpdateError(
+                                f"{current_url} is larger than the allowed "
+                                f"{human_size(max_bytes)}"
+                            )
+                        raise UpdateError(
+                            f"{current_url}: expected {expected_size} bytes, got more"
+                        )
+                    digest.update(chunk)
+                    fh.write(chunk)
+        except OSError as exc:
+            self._drop_conn(key, resp)
+            with contextlib.suppress(OSError):
+                dest.unlink()
+            raise UpdateError(f"could not write {dest}: {exc}") from exc
+        except BaseException:
+            self._drop_conn(key, resp)
+            with contextlib.suppress(OSError):
+                dest.unlink()
+            raise
+
+        if declared is not None and total < declared:
+            self._drop_conn(key, resp)
+            with contextlib.suppress(OSError):
+                dest.unlink()
+            raise NetworkError(
+                f"download failed: {current_url}: truncated response "
+                f"({total} of {declared} bytes)"
+            )
+        if resp.will_close or not (resp.isclosed() or resp.length == 0):
+            self._drop_conn(key, resp)
+        else:
+            resp.close()
+        if expected_size is not None and total != expected_size:
+            with contextlib.suppress(OSError):
+                dest.unlink()
+            raise UpdateError(f"{current_url}: expected {expected_size} bytes, got {total}")
+        return digest.hexdigest()
 
 
 def http_get(
@@ -2433,21 +2467,111 @@ def cmd_uninstall(ctx: Ctx, *, remove_self: bool, dry_run: bool, assume_yes: boo
     return 0
 
 
+_GITHUB_RELEASE_TAG_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/tag/([^\s\x00-\x1f\x7f/]+)\Z"
+)
+
+
+def _validate_release_base_url(raw: str, *, allow_insecure: bool) -> str:
+    base = raw.rstrip("/")
+    safe_display = "<redacted>" if "@" in base else base
+    if not base or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in base):
+        raise UpdateError(f"invalid CLAUDE_UPDATE_RELEASE_BASE_URL: {safe_display!r}")
+    if "?" in base or "#" in base:
+        raise UpdateError(
+            "CLAUDE_UPDATE_RELEASE_BASE_URL must not contain a query string or fragment"
+        )
+    try:
+        parts = urllib.parse.urlsplit(base)
+    except ValueError as exc:
+        raise UpdateError(f"invalid CLAUDE_UPDATE_RELEASE_BASE_URL: {safe_display!r}") from exc
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise UpdateError("CLAUDE_UPDATE_RELEASE_BASE_URL must not contain credentials")
+    scheme = parts.scheme.lower()
+    if scheme != "https" and not (allow_insecure and scheme == "http"):
+        raise UpdateError(f"refusing to download over {scheme or 'unknown'}: {base}")
+    if not parts.hostname:
+        raise UpdateError(f"invalid CLAUDE_UPDATE_RELEASE_BASE_URL: {base!r}")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise UpdateError(f"invalid port in CLAUDE_UPDATE_RELEASE_BASE_URL: {base!r}") from exc
+    if port is not None and port == 0:
+        raise UpdateError(f"invalid port in CLAUDE_UPDATE_RELEASE_BASE_URL: {base!r}")
+    return base
+
+
+def _resolve_github_release_base(session: HttpSession, repo: str, *, allow_insecure: bool) -> str:
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    effective = session.resolve_redirect(latest_url, allow_insecure=allow_insecure)
+    effective = effective.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    match = _GITHUB_RELEASE_TAG_RE.match(effective)
+    if not match:
+        raise UpdateError(
+            f"could not resolve latest release tag from {latest_url} (got {effective!r})"
+        )
+    resolved_owner, resolved_repo, tag = match.groups()
+    if f"{resolved_owner}/{resolved_repo}".lower() != repo.lower():
+        raise UpdateError(
+            f"release redirect target '{resolved_owner}/{resolved_repo}' does not match '{repo}'"
+        )
+    if tag in {".", ".."}:
+        raise UpdateError(f"resolved release tag {tag!r} is invalid")
+    return f"https://github.com/{resolved_owner}/{resolved_repo}/releases/download/{tag}"
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    fh: IO[bytes] | None = None
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or not (st.st_mode & 0o100)
+            or st.st_size > MAX_SELF_BYTES
+        ):
+            return None
+        fh = os.fdopen(fd, "rb")
+        data = fh.read(MAX_SELF_BYTES + 1)
+        if len(data) > MAX_SELF_BYTES:
+            return None
+        return hashlib.sha256(data).hexdigest()
+    except OSError:
+        return None
+    finally:
+        if fh is not None:
+            fh.close()
+        else:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def cmd_self_update(ctx: Ctx) -> int:
     repo = os.environ.get("CLAUDE_UPDATE_RELEASE_REPO", DEFAULT_REPO)
     if not RELEASE_REPO_RE.match(repo) or any(p in {".", ".."} for p in repo.split("/")):
         raise UpdateError(f"invalid CLAUDE_UPDATE_RELEASE_REPO {repo!r}; expected owner/repo")
-    base = (
-        os.environ.get("CLAUDE_UPDATE_RELEASE_BASE_URL")
-        or f"https://github.com/{repo}/releases/latest/download"
-    )
-    base = base.rstrip("/")
     allow = ctx.upstream.allow_insecure
-    with tempfile.TemporaryDirectory(prefix="claude-update-") as tmp:
+    raw_base = os.environ.get("CLAUDE_UPDATE_RELEASE_BASE_URL")
+    base = _validate_release_base_url(raw_base, allow_insecure=allow) if raw_base else None
+    with (
+        locked(ctx.paths),
+        HttpSession() as session,
+        tempfile.TemporaryDirectory(prefix="claude-update-") as tmp,
+    ):
+        if base is None:
+            base = _resolve_github_release_base(session, repo, allow_insecure=allow)
         new, sums = Path(tmp) / NAME, Path(tmp) / "SHA256SUMS"
-        ctx.log(f"downloading the latest {NAME} release")
-        got = http_get(f"{base}/{NAME}", new, max_bytes=MAX_SELF_BYTES, allow_insecure=allow)
-        http_get(f"{base}/SHA256SUMS", sums, max_bytes=64 * 1024, allow_insecure=allow)
+        ctx.log(f"checking the latest {NAME} release")
+        http_get(
+            f"{base}/SHA256SUMS",
+            sums,
+            max_bytes=64 * 1024,
+            allow_insecure=allow,
+            session=session,
+        )
         want = ""
         for line in sums.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split()
@@ -2458,27 +2582,34 @@ def cmd_self_update(ctx: Ctx) -> int:
             ):
                 want = parts[0].lower()
                 break
-        if not want or got != want:
+        if not want:
             raise UpdateError(f"{NAME} checksum mismatch")
-        source = new.read_text(encoding="utf-8")
-        try:
-            compile(source, NAME, "exec")
-        except SyntaxError as exc:
-            raise UpdateError(f"the downloaded {NAME} does not parse") from exc
-        match = CLI_VERSION_RE.search(source)
-        if same_content(ctx.paths.cli, source):
+        if _file_sha256(ctx.paths.cli) == want:
             ctx.log(f"{NAME} is already the latest release")
             return 0
-        write_file_atomic(ctx.paths.cli, source, 0o755)
+        ctx.log(f"downloading the latest {NAME} release")
+        got = http_get(
+            f"{base}/{NAME}",
+            new,
+            max_bytes=MAX_SELF_BYTES,
+            allow_insecure=allow,
+            session=session,
+        )
+        if got != want:
+            raise UpdateError(f"{NAME} checksum mismatch")
+        raw = new.read_bytes()
+        try:
+            source = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise UpdateError(f"the downloaded {NAME} is not valid UTF-8") from exc
+        try:
+            compile(source, NAME, "exec")
+        except (SyntaxError, ValueError) as exc:
+            raise UpdateError(f"the downloaded {NAME} does not parse") from exc
+        match = CLI_VERSION_RE.search(source)
+        write_file_atomic(ctx.paths.cli, raw, 0o755)
         ctx.log(f"updated {ctx.paths.cli} to {match.group(1) if match else 'the latest release'}")
     return 0
-
-
-def same_content(path: Path, source: str) -> bool:
-    try:
-        return path.read_text(encoding="utf-8") == source
-    except OSError:
-        return False
 
 
 def cmd_verify_upstream(ctx: Ctx, *, download: bool) -> int:
