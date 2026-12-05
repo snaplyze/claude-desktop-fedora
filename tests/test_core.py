@@ -10,7 +10,6 @@ import stat
 import tarfile
 import tempfile
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -122,6 +121,61 @@ class ParseTests(unittest.TestCase):
                 cli.parse_packages(self.stanza("1.0", Size=str(cli.MAX_DEB_BYTES + 1))), "amd64"
             )
 
+    def test_unicode_digits_do_not_crash_parsers(self) -> None:
+        # Unicode superscript '²' and >4300-digit strings must never raise ValueError.
+        huge = "9" * 5000
+        self.assertEqual(cli.compare_versions("²:1.0", "1.0"), 1)
+        self.assertIsInstance(cli.compare_versions(f"{huge}:1.0", "1.0"), int)
+        rel_text = (
+            "Valid-Until: Fri, 01 Jan 2100 00:00:00 UTC\n"
+            "SHA256:\n"
+            f" {'a' * 64} ² main/binary-amd64/Packages\n"
+            f" {'b' * 64} {huge} main/binary-arm64/Packages\n"
+        )
+        _, hashes = cli.parse_release(rel_text)
+        self.assertNotIn("main/binary-amd64/Packages", hashes)
+        self.assertNotIn("main/binary-arm64/Packages", hashes)
+        for bad_size in ("²", huge):
+            with self.subTest(bad_size=len(bad_size)), self.assertRaises(cli.UpdateError):
+                cli.select_latest(cli.parse_packages(self.stanza("1.0", Size=bad_size)), "amd64")
+
+    def test_missing_architecture_is_ignored(self) -> None:
+        lines = [
+            line
+            for line in self.stanza("9.9.9").splitlines()
+            if not line.startswith("Architecture:")
+        ]
+        no_arch = "\n".join(lines) + "\n"
+        with self.assertRaises(cli.UpdateError):
+            cli.select_latest(cli.parse_packages(no_arch), "amd64")
+        pkg = cli.select_latest(cli.parse_packages(no_arch + "\n" + self.stanza("1.0.0")), "amd64")
+        self.assertEqual(pkg.version, "1.0.0")
+
+    def test_deb822_case_insensitivity_tabs_and_naive_datetime(self) -> None:
+        rel_text = (
+            "valid-until: Fri, 01 Jan 2100 00:00:00 UTC\n"
+            "sha256:\n"
+            f"\t{'a' * 64} 120 main/binary-amd64/Packages\n"
+        )
+        expires, hashes = cli.parse_release(rel_text)
+        self.assertEqual(expires.year, 2100)
+        self.assertEqual(hashes["main/binary-amd64/Packages"], ("a" * 64, 120))
+
+        with self.assertRaises(cli.UpdateError):
+            cli.parse_release("Valid-Until: Fri, 01 Jan 2100 00:00:00\nSHA256:\n")
+
+        mixed = (
+            "package: claude-desktop\n"
+            "version: 2.0.0\n"
+            "architecture: amd64\n"
+            "filename: pool/main/c/claude-desktop/claude-desktop_2.0.0_amd64.deb\n"
+            "size: 42\n"
+            f"sha256: {'f' * 64}\n"
+        )
+        pkg = cli.select_latest(cli.parse_packages(mixed), "amd64")
+        self.assertEqual(pkg.version, "2.0.0")
+        self.assertEqual(pkg.size, 42)
+
 
 class DesktopFileTests(unittest.TestCase):
     def test_quote_plain_and_special(self) -> None:
@@ -161,16 +215,385 @@ class DesktopFileTests(unittest.TestCase):
 
 
 class HttpTests(unittest.TestCase):
-    def test_plain_http_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(cli.UpdateError):
-            cli.http_get("http://example.invalid/x", Path(tmp) / "x", max_bytes=10)
+    def _start_server(self, handler_cls):
+        import threading
+        from http.server import ThreadingHTTPServer
 
-    def test_redirect_to_http_is_refused(self) -> None:
-        handler = cli._https_only_redirects(False)
-        with self.assertRaises(urllib.error.URLError):
-            handler.redirect_request(
-                mock.Mock(), mock.Mock(), 302, "Found", {}, "http://evil.invalid/x"
+        class QuietServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, request, client_address) -> None:
+                pass
+
+        server = QuietServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_plain_http_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(cli.UpdateError) as cm:
+                cli.http_get("http://example.invalid/x", Path(tmp) / "x", max_bytes=10)
+            self.assertNotIsInstance(cm.exception, cli.NetworkError)
+
+    def test_redirect_following_downgrade_port_zero_and_limits(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/rel":
+                    self.send_response(302)
+                    self.send_header("Location", "/final")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/final":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                elif self.path == "/loop":
+                    self.send_response(302)
+                    self.send_header("Location", "/loop")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/blank-loc":
+                    self.send_response(302)
+                    self.send_header("Location", "   ")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/cl-te":
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"2\r\nok\r\n0\r\n\r\n")
+
+        base = self._start_server(RedirectHandler)
+        with tempfile.TemporaryDirectory() as tmp, cli.HttpSession() as session:
+            # Relative redirect succeeds.
+            dest = Path(tmp) / "ok"
+            session.get(f"{base}/rel", dest, max_bytes=1024, allow_insecure=True)
+            self.assertEqual(dest.read_bytes(), b"ok")
+
+            # Redirect loop hits MAX_REDIRECTS -> NetworkError.
+            with self.assertRaisesRegex(cli.NetworkError, "too many redirects"):
+                session.get(f"{base}/loop", Path(tmp) / "l", max_bytes=1024, allow_insecure=True)
+
+            # Blank Location header does not loop -> treated as HTTP 302 NetworkError.
+            with self.assertRaises(cli.NetworkError) as cm_blank:
+                session.get(
+                    f"{base}/blank-loc", Path(tmp) / "b", max_bytes=1024, allow_insecure=True
+                )
+            self.assertEqual(cm_blank.exception.status, 302)
+
+            # Conflicting Transfer-Encoding + Content-Length -> UpdateError.
+            with self.assertRaises(cli.UpdateError) as cm_clte:
+                session.get(f"{base}/cl-te", Path(tmp) / "c", max_bytes=1024, allow_insecure=True)
+            self.assertNotIsInstance(cm_clte.exception, cli.NetworkError)
+
+            # Port 0 rejected.
+            with self.assertRaises(cli.UpdateError):
+                session.get("https://example.invalid:0/x", Path(tmp) / "p0", max_bytes=10)
+
+            # End-to-end HTTPS -> HTTP redirect downgrade raises UpdateError (exit 1).
+            fake_resp = mock.MagicMock()
+            fake_resp.status = 302
+            fake_resp.reason = "Found"
+            fake_resp.will_close = True
+            fake_resp.getheader.side_effect = lambda h: (
+                "http://evil.invalid/x" if h.lower() == "location" else None
             )
+            fake_conn = mock.MagicMock()
+            fake_conn.sock = None
+            fake_conn.getresponse.return_value = fake_resp
+            with (
+                mock.patch.object(cli.http.client, "HTTPSConnection", return_value=fake_conn),
+                self.assertRaises(cli.UpdateError) as cm_down,
+            ):
+                session.get("https://example.invalid/start", Path(tmp) / "d", max_bytes=1024)
+            self.assertNotIsInstance(cm_down.exception, cli.NetworkError)
+            self.assertEqual(cm_down.exception.exit_code, 1)
+
+    def test_truncated_content_length_raises_network_error_and_cleans_up(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        class TruncatedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                self.wfile.write(b"x" * 100)
+                self.wfile.flush()
+                self.close_connection = True
+
+        base = self._start_server(TruncatedHandler)
+        with tempfile.TemporaryDirectory() as tmp, cli.HttpSession() as session:
+            for exp in (None, 1000):
+                dest = Path(tmp) / f"trunc-{exp}"
+                with self.subTest(expected_size=exp), self.assertRaises(cli.NetworkError):
+                    session.get(
+                        f"{base}/t", dest, max_bytes=2000, expected_size=exp, allow_insecure=True
+                    )
+                self.assertFalse(dest.exists())
+                self.assertEqual(session._conns, {})
+
+    def test_stale_keepalive_retries_on_remote_disconnect_and_ssl_eof(self) -> None:
+        import http.client
+        import ssl
+
+        for exc_cls in (http.client.RemoteDisconnected, ssl.SSLEOFError):
+            with self.subTest(exc=exc_cls.__name__), tempfile.TemporaryDirectory() as tmp:
+                session = cli.HttpSession()
+                self.addCleanup(session.close)
+                stale_conn = mock.MagicMock()
+                stale_conn.sock = mock.MagicMock()
+                stale_conn.getresponse.side_effect = exc_cls("dropped")
+                session._conns[("https", "example.invalid", 443)] = cli._ConnEntry(conn=stale_conn)
+
+                fresh_resp = mock.MagicMock()
+                fresh_resp.status = 200
+                fresh_resp.reason = "OK"
+                fresh_resp.chunked = False
+                fresh_resp.will_close = False
+                fresh_resp.isclosed.return_value = True
+                fresh_resp.getheader.side_effect = lambda h: (
+                    "2" if h.lower() == "content-length" else None
+                )
+                fresh_resp.read1.side_effect = [b"ok", b""]
+                fresh_conn = mock.MagicMock()
+                fresh_conn.sock = mock.MagicMock()
+                fresh_conn.getresponse.return_value = fresh_resp
+
+                dest = Path(tmp) / "retry"
+                with mock.patch.object(cli.http.client, "HTTPSConnection", return_value=fresh_conn):
+                    session.get("https://example.invalid/ok", dest, max_bytes=1024)
+                self.assertEqual(dest.read_bytes(), b"ok")
+
+    def test_proxy_keepalive_auth_and_error_redaction(self) -> None:
+        import os
+        from http.server import BaseHTTPRequestHandler
+
+        seen: list[tuple[str, str | None, str | None]] = []
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                seen.append((self.path, self.headers.get("Host"), self.headers.get("Proxy-Authorization")))
+                body = b"proxied"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        proxy_base = self._start_server(ProxyHandler)
+        proxy_hostport = proxy_base.removeprefix("http://")
+        proxy_env = {"http_proxy": f"http://alice:s3cr3t@{proxy_hostport}", "no_proxy": ""}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, proxy_env),
+            cli.HttpSession() as session,
+        ):
+            session.get(
+                "http://target.invalid:8080/one", Path(tmp) / "1", max_bytes=1024, allow_insecure=True
+            )
+            session.get(
+                "http://target.invalid:8080/two", Path(tmp) / "2", max_bytes=1024, allow_insecure=True
+            )
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][0], "http://target.invalid:8080/one")
+        self.assertEqual(seen[1][0], "http://target.invalid:8080/two")
+        self.assertEqual(seen[0][1], "target.invalid:8080")
+        self.assertEqual(seen[1][1], "target.invalid:8080")
+        self.assertIsNotNone(seen[0][2])
+        self.assertEqual(seen[0][2], seen[1][2])
+
+        # Schemeless proxy works, bad proxy port/scheme raises UpdateError without leaking secret.
+        self.assertEqual(cli.HttpSession._parse_proxy("proxy.invalid:3128"), ("proxy.invalid", 3128, None))
+        for bad in (
+            "socks5://alice:TOPSECRET@proxy.invalid:1080",
+            "http://alice:TOPSECRET@proxy.invalid:badport",
+            "https://alice:TOPSECRET@proxy.invalid:443",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(cli.UpdateError) as cm:
+                cli.HttpSession._parse_proxy(bad)
+            self.assertNotIn("TOPSECRET", str(cm.exception))
+
+        # HTTPS proxy sets tunnel with Proxy-Authorization header.
+        fake_conn = mock.MagicMock()
+        with (
+            mock.patch.dict(os.environ, {"https_proxy": "http://u:p@proxy.invalid:3128", "no_proxy": ""}),
+            mock.patch.object(cli.http.client, "HTTPSConnection", return_value=fake_conn),
+            cli.HttpSession() as session,
+        ):
+            session._get_conn("https", "downloads.claude.ai", 443, 10)
+        fake_conn.set_tunnel.assert_called_once()
+        t_args, t_kwargs = fake_conn.set_tunnel.call_args
+        self.assertEqual(t_args, ("downloads.claude.ai", 443))
+        self.assertIn("Proxy-Authorization", t_kwargs["headers"])
+
+    def test_tls_context_enforces_tls12(self) -> None:
+        import ssl
+
+        session = cli.HttpSession()
+        self.addCleanup(session.close)
+        self.assertEqual(session._ssl_context().minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_keepalive_reuses_single_tcp_connection_and_handles_unicode_content_length(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        connections = 0
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                nonlocal connections
+                connections += 1
+                super().setup()
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = f"ok:{self.path}".encode()
+                self.send_response(200)
+                if self.path == "/unicode-cl":
+                    self.send_header("Content-Length", "²")
+                elif self.path == "/huge-cl":
+                    self.send_header("Content-Length", "9" * 5000)
+                else:
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        base = self._start_server(KeepAliveHandler)
+        with tempfile.TemporaryDirectory() as tmp, cli.HttpSession() as session:
+            for i in range(4):
+                session.get(
+                    f"{base}/item-{i}", Path(tmp) / f"f{i}", max_bytes=1024, allow_insecure=True
+                )
+            self.assertEqual(connections, 1)
+            # Non-ASCII and 5000-digit Content-Length must raise UpdateError, never ValueError.
+            for bad_path in ("/unicode-cl", "/huge-cl"):
+                with self.subTest(bad_path=bad_path), self.assertRaises(cli.UpdateError):
+                    session.get(
+                        f"{base}{bad_path}", Path(tmp) / "u", max_bytes=1024, allow_insecure=True
+                    )
+
+    def test_expected_size_aborts_early_and_local_write_error_is_update_error(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        sent_bytes = 0
+
+        class ChunkedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                nonlocal sent_bytes
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                chunk = b"A" * 4096
+                try:
+                    for _ in range(500):
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                        self.wfile.flush()
+                        sent_bytes += len(chunk)
+                    self.wfile.write(b"0\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        base = self._start_server(ChunkedHandler)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "small"
+            with self.assertRaises(cli.UpdateError) as cm:
+                cli.http_get(
+                    f"{base}/stream",
+                    dest,
+                    max_bytes=10_000_000,
+                    expected_size=100,
+                    allow_insecure=True,
+                )
+            self.assertNotIsInstance(cm.exception, cli.NetworkError)
+            # Partial file must be cleaned up and stream aborted well below full 200 KiB.
+            self.assertFalse(dest.exists())
+            self.assertLess(sent_bytes, 500 * 4096)
+
+            # Local disk write error (e.g. ENOSPC / missing parent dir) -> UpdateError (exit 1).
+            with self.assertRaises(cli.UpdateError) as cm2:
+                cli.http_get(
+                    f"{base}/stream",
+                    Path(tmp) / "no-such-dir" / "out",
+                    max_bytes=10_000_000,
+                    allow_insecure=True,
+                )
+            self.assertNotIsInstance(cm2.exception, cli.NetworkError)
+            self.assertEqual(cm2.exception.exit_code, 1)
+
+    def test_total_deadline_aborts_slowloris_stream(self) -> None:
+        import time
+        from http.server import BaseHTTPRequestHandler
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                status = 404 if self.path == "/slow-404" else 200
+                self.send_response(status)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                try:
+                    for _ in range(100):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        base = self._start_server(SlowHandler)
+        for path in ("/slow", "/slow-404"):
+            t0 = time.monotonic()
+            with (
+                self.subTest(path=path),
+                tempfile.TemporaryDirectory() as tmp,
+                self.assertRaises(cli.NetworkError),
+            ):
+                cli.http_get(
+                    f"{base}{path}",
+                    Path(tmp) / "slow",
+                    max_bytes=1024,
+                    allow_insecure=True,
+                    timeout=5,
+                    total_timeout=0.15,
+                )
+            self.assertLess(time.monotonic() - t0, 1.5)
 
 
 class ExtractTests(unittest.TestCase):

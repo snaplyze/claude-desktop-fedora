@@ -129,12 +129,12 @@
   - *Путь и нагрузка:* каждый `check`/`background-check`/`install`/`update`/`verify-upstream` (5–6 запросов к `downloads.claude.ai`, индекс 75 станз = `81.5 KiB` и растёт).
   - *Инварианты:* HTTPS-only (вкл. все редиректы, лимит редиректов), системная проверка TLS (`ssl.create_default_context()`), таймауты, `max_bytes`, потоковый лимит `gzip` ≤ `MAX_TEXT_BYTES`, fallback на `Packages` без `.gz`.
   - *Базовый замер:* структурно 5–6 TLS-рукопожатий и `81,528 B` `Packages`; перед правкой снять медиану 5 прогонов `HOME=$(mktemp -d) python3 claude-update verify-upstream` (без `--download`) и локального TLS-стенда с RTT 50 мс.
-  - *Целевой предел:* цель по времени не задана: нужно решение владельца (структурно: 1 TLS-соединение вместо 5–6 и ~9.1 KiB `Packages.gz` вместо 81.5 KiB).
+  - *Целевой предел:* `1` TLS-соединение на сессию вместо `5–6`, предпочтение `Packages.gz` (~`9.1 KiB` вместо `81.5 KiB`) и ранний обрыв по `min(max_bytes, expected_size)` (применено по полномочиям владельца).
   - *Способ сравнения:* медиана 5–10 прогонов «до/после» на локальном TLS-стенде с фиксированным RTT и `verify-upstream` (число TLS handshakes, байты индекса, wall-time).
   - *Что удаляется:* создание нового `urllib.request.build_opener` на каждый запрос внутри одной сессии `resolve_latest`/`cmd_install`.
 - **Решение и риски:** stdlib-сессия поверх `http.client.HTTPSConnection` (с retry при закрытии keep-alive для GET); `expected_size=hashes[rel][1]` и обрыв по `min(max_bytes, expected_size)`; поддержка `Packages.gz` с SHA-256 и потоковым `gzip` ≤ `MAX_TEXT_BYTES`. Риски: сохранить проверки редиректов и совместимость с `MockRepo`.
 - **Приёмка:** замер «до/после» подтверждает 1 TLS-соединение и ~9× снижение байт индекса; proven-biting тесты на non-HTTPS redirect, gzip-бомбу > `MAX_TEXT_BYTES`, битый SHA-256 `.gz` и обрыв по `expected_size`.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: размеры подтверждены по `docs/UPSTREAM-NOTES.md`, живой RTT снимается до правки | шаг: реализация | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`HttpSession` поверх `http.client`+`ssl` с keep-alive, `Packages.gz` + `_LimitedReader(MAX_TEXT_BYTES)` + fallback на `Packages`, `expected_size` с ранним обрывом; удалён `_https_only_redirects`) | проверка: живой `verify-upstream` на `downloads.claude.ai` — **1 TLS-соединение** (было 5), медиана 5 прогонов `1980.5 → 1349.6 ms` (`1.47×`); `HttpTests`/`VerificationTests` + `make check` (`150/150` за `5.65s`) | шаг: ревью и слияние PR | попыток: 0.
 
 ---
 
@@ -152,14 +152,14 @@
 - **Результат и границы:** не-HTTPS редирект и локальные `OSError` (`ENOSPC`/`EACCES`) возвращают `UpdateError` (код `1`, не `SuccessExitStatus=75`); заданы общий дедлайн загрузки, `TLSv1_2` и `TimeoutStartSec=30m`. Границы: `claude-update:320-360,1037-1047` (поверх транспорта `AUD-009`) и `HttpTests`/`TimerAndConfigTests`.
 - **Доказательство и решение:** `_https_only_redirects` (`320-321`) и `open`/`write` (`345-360`) попадают в `NetworkError` (`75`, `1045`); `Type=oneshot` без `TimeoutStartSec` (риск slowloris + вечного `lock`); `TLSv1_2` не задан явно. Перевести на `UpdateError`, добавить `time.monotonic()` дедлайн, `minimum_version=TLSv1_2`, `TimeoutStartSec=30m`. Риски: обновить `test_core.py:167`.
 - **Приёмка:** тесты на exit `1` при HTTPS→HTTP редиректе и `ENOSPC`, наличие `TimeoutStartSec=` в юните.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: подтверждено по коду | шаг: после `AUD-009` | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`UpdateError` exit `1` для non-HTTPS редиректа и локальных `OSError`, общий дедлайн через `time.monotonic()` + `resp.read1()`, `TLSv1_2`, `TimeoutStartSec=30m`) | проверка: `HttpTests`/`InstallTests` (RED→GREEN) и `make check` (`150/150`) | шаг: ревью и слияние PR | попыток: 0.
 
 ### AUD-012 — Устранить дефекты парсеров метаданных (`parse_release`, `parse_packages`, `select_latest`, `http_get`, `_split_version`)
 - **Трекер:** [#18](https://github.com/snaplyze/claude-desktop-fedora/issues/18) | **Тип:** дефект данных / парсинга | **Приоритет:** `P2` | **Трудоёмкость:** `S` | **Зависимости:** нет
 - **Результат и границы:** парсеры устойчивы к не-ASCII цифрам (`'²'`), требуют явного совпадения `Architecture`, регистронезависимы к deb822, поддерживают `\t` и отклоняют naive `datetime`. Границы: `claude-update:347,414,443-496` и `ParseTests`/`HttpTests`.
 - **Доказательство и решение:** `.isdigit()`+`int()` на `347,414,450,491` (в снимке `'²'` дал `ValueError`); `480` (`fields.get("Architecture", arch) != arch`); `443-447,455-459,465-471`. Ввести `_is_ascii_digits`, `fields.get("Architecture") == arch`, регистронезависимый deb822 + `\t`, отказ на naive `datetime`. Риски: сохранить контракт `parse_packages` для `test_core.py`.
 - **Приёмка:** тесты на `'²'` во всех 4 точках, отсутствие `Architecture` и разный регистр полей.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: `'²'` воспроизведён в снимке | шаг: реализация | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`_is_ascii_digits`/`_is_ascii_digit` во всех 4+ точках, строгий `architecture == arch`, регистронезависимый deb822 + `\t`, отказ на naive `datetime`) | проверка: `ParseTests`/`HttpTests` (RED→GREEN) и `make check` (`150/150`) | шаг: ревью и слияние PR | попыток: 0.
 
 ### AUD-013 — Исправить экранирование и валидацию файлов интеграции (`.desktop`, D-Bus `.service`, `_render`, `systemd_quote`, `notify`)
 - **Трекер:** [#19](https://github.com/snaplyze/claude-desktop-fedora/issues/19) | **Тип:** дефект данных / интеграции | **Приоритет:** `P2` | **Трудоёмкость:** `M` | **Зависимости:** нет

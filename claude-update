@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import bz2
 import contextlib
 import fcntl
@@ -20,12 +21,13 @@ import re
 import secrets
 import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
-import urllib.error
+import time
 import urllib.parse
 import urllib.request
 import zlib
@@ -328,15 +330,367 @@ def deb_arch() -> str:
 # HTTP
 # ---------------------------------------------------------------------------
 
+MAX_REDIRECTS = 10
 
-def _https_only_redirects(allow_insecure: bool) -> urllib.request.HTTPRedirectHandler:
-    class Handler(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-            if not allow_insecure and urllib.parse.urlsplit(newurl).scheme != "https":
-                raise urllib.error.URLError(f"refusing redirect to a non-HTTPS URL: {newurl}")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-    return Handler()
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _parse_ascii_uint(value: str, *, max_digits: int = 20) -> int | None:
+    if not _is_ascii_digits(value):
+        return None
+    trimmed = value.lstrip("0") or "0"
+    if len(trimmed) > max_digits:
+        return None
+    return int(trimmed)
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+@dataclass
+class _ConnEntry:
+    conn: http.client.HTTPConnection
+    proxy_prefix: str | None = None
+    proxy_auth: str | None = None
+
+
+class HttpSession:
+    """Keep-alive HTTPS/HTTP client using only stdlib http.client + ssl."""
+
+    def __init__(self) -> None:
+        self._conns: dict[tuple[str, str, int], _ConnEntry] = {}
+        self._tls_ctx: ssl.SSLContext | None = None
+
+    def __enter__(self) -> HttpSession:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        for entry in self._conns.values():
+            with contextlib.suppress(OSError):
+                entry.conn.close()
+        self._conns.clear()
+
+    def _ssl_context(self) -> ssl.SSLContext:
+        if self._tls_ctx is None:
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self._tls_ctx = ctx
+        return self._tls_ctx
+
+    @staticmethod
+    def _validate_url(
+        url: str, *, allow_insecure: bool, redirected: bool = False
+    ) -> urllib.parse.SplitResult:
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme.lower()
+        if scheme != "https" and not (allow_insecure and scheme == "http"):
+            if redirected:
+                raise UpdateError(f"refusing redirect to a non-HTTPS URL: {url}")
+            raise UpdateError(f"refusing to download over {scheme or 'an unknown scheme'}: {url}")
+        if not parts.hostname:
+            raise UpdateError(f"invalid download URL: {url}")
+        try:
+            port = parts.port
+        except ValueError as exc:
+            raise UpdateError(f"invalid port in URL: {url}") from exc
+        if port == 0:
+            raise UpdateError(f"invalid port in URL: {url}")
+        return parts
+
+    @staticmethod
+    def _parse_proxy(proxy_url: str) -> tuple[str, int, str | None]:
+        raw = proxy_url.strip()
+        normalized = raw if "://" in raw else f"http://{raw}"
+        p = urllib.parse.urlsplit(normalized)
+        pscheme = p.scheme.lower()
+        # Omit userinfo/credentials from any error message.
+        safe_host = p.hostname or "<invalid>"
+        if pscheme != "http" or not p.hostname:
+            raise UpdateError(f"unsupported or invalid proxy URL ({pscheme}://{safe_host})")
+        try:
+            pport = p.port
+        except ValueError as exc:
+            raise UpdateError(f"invalid proxy port for {safe_host}") from exc
+        if pport == 0:
+            raise UpdateError(f"invalid proxy port for {safe_host}")
+        auth: str | None = None
+        if p.username is not None:
+            user = urllib.parse.unquote(p.username)
+            pwd_part = urllib.parse.unquote(p.password or "")
+            token = base64.b64encode(f"{user}:{pwd_part}".encode()).decode("ascii")
+            auth = f"Basic {token}"
+        return p.hostname, pport or 80, auth
+
+    @staticmethod
+    def _live_sock(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> Any:
+        if conn.sock is not None:
+            return conn.sock
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        return getattr(raw, "_sock", None)
+
+    def _drop_conn(
+        self, key: tuple[str, str, int], resp: http.client.HTTPResponse | None = None
+    ) -> None:
+        if resp is not None:
+            with contextlib.suppress(OSError):
+                resp.close()
+        entry = self._conns.pop(key, None)
+        if entry is not None:
+            with contextlib.suppress(OSError):
+                entry.conn.close()
+
+    def _get_conn(
+        self, scheme: str, host: str, port: int, timeout: float
+    ) -> tuple[_ConnEntry, bool]:
+        key = (scheme, host, port)
+        existing = self._conns.get(key)
+        if existing is not None:
+            if existing.conn.sock is not None:
+                existing.conn.timeout = timeout
+                with contextlib.suppress(OSError):
+                    existing.conn.sock.settimeout(timeout)
+                return existing, True
+            self._drop_conn(key)
+
+        proxies = urllib.request.getproxies()
+        proxy_url = None if urllib.request.proxy_bypass(f"{host}:{port}") else proxies.get(scheme)
+        proxy_prefix: str | None = None
+        proxy_auth: str | None = None
+        if proxy_url:
+            phost, pport, pauth = self._parse_proxy(proxy_url)
+            if scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    phost, pport, timeout=timeout, context=self._ssl_context()
+                )
+                tunnel_headers = {"Proxy-Authorization": pauth} if pauth else None
+                conn.set_tunnel(host, port, headers=tunnel_headers)
+            else:
+                conn = http.client.HTTPConnection(phost, pport, timeout=timeout)
+                host_hdr = f"[{host}]" if ":" in host else host
+                proxy_prefix = f"{scheme}://{host_hdr}:{port}"
+                proxy_auth = pauth
+        elif scheme == "https":
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=self._ssl_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        entry = _ConnEntry(conn=conn, proxy_prefix=proxy_prefix, proxy_auth=proxy_auth)
+        self._conns[key] = entry
+        return entry, False
+
+    def _drain_or_drop(
+        self,
+        key: tuple[str, str, int],
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        *,
+        timeout: float,
+        deadline: float,
+        cap: int = 65536,
+    ) -> None:
+        if resp.will_close:
+            self._drop_conn(key, resp)
+            return
+        try:
+            drained = 0
+            while drained < cap:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._drop_conn(key, resp)
+                    return
+                sock = self._live_sock(conn, resp)
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.settimeout(min(timeout, remaining))
+                chunk = resp.read1(min(16384, cap - drained + 1))
+                if not chunk:
+                    if resp.length in (None, 0) and (resp.isclosed() or resp.length == 0):
+                        resp.close()
+                        return
+                    self._drop_conn(key, resp)
+                    return
+                drained += len(chunk)
+        except (http.client.HTTPException, OSError, ssl.SSLError):
+            pass
+        self._drop_conn(key, resp)
+
+    def get(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        max_bytes: int,
+        allow_insecure: bool = False,
+        expected_size: int | None = None,
+        timeout: float = 30,
+        total_timeout: float | None = None,
+    ) -> str:
+        """Download url to dest and return its SHA-256. HTTPS only, size and time capped."""
+        overall = total_timeout if total_timeout is not None else max(timeout * 10, 300.0)
+        deadline = time.monotonic() + overall
+        current_url = url
+        byte_limit = min(max_bytes, expected_size) if expected_size is not None else max_bytes
+
+        for redirects in range(MAX_REDIRECTS + 1):
+            parts = self._validate_url(
+                current_url, allow_insecure=allow_insecure, redirected=redirects > 0
+            )
+            scheme = parts.scheme.lower()
+            host = parts.hostname or ""
+            port = parts.port or (443 if scheme == "https" else 80)
+            key = (scheme, host, port)
+            target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+            resp: http.client.HTTPResponse | None = None
+            entry: _ConnEntry | None = None
+            for _attempt in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._drop_conn(key)
+                    raise NetworkError(f"download failed: {current_url}: timed out")
+                req_timeout = min(timeout, remaining)
+                entry, reused = self._get_conn(scheme, host, port, req_timeout)
+                req_target = f"{entry.proxy_prefix}{target}" if entry.proxy_prefix else target
+                headers = {"User-Agent": f"{NAME}/{VERSION}", "Connection": "keep-alive"}
+                if entry.proxy_prefix:
+                    host_hdr = f"[{host}]" if ":" in host else host
+                    default_port = 443 if scheme == "https" else 80
+                    headers["Host"] = host_hdr if port == default_port else f"{host_hdr}:{port}"
+                    if entry.proxy_auth:
+                        headers["Proxy-Authorization"] = entry.proxy_auth
+                try:
+                    entry.conn.request("GET", req_target, headers=headers)
+                    resp = entry.conn.getresponse()
+                    break
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    BrokenPipeError,
+                    ssl.SSLEOFError,
+                    ssl.SSLZeroReturnError,
+                ) as exc:
+                    self._drop_conn(key)
+                    if reused:
+                        continue
+                    raise NetworkError(f"download failed: {current_url}: {exc}") from exc
+                except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
+                    self._drop_conn(key)
+                    raise NetworkError(f"download failed: {current_url}: {exc}") from exc
+            assert resp is not None and entry is not None
+
+            if resp.status in {301, 302, 303, 307, 308}:
+                location = (resp.getheader("Location") or "").strip()
+                if location:
+                    self._drain_or_drop(key, entry.conn, resp, timeout=timeout, deadline=deadline)
+                    if redirects == MAX_REDIRECTS:
+                        raise NetworkError(f"download failed: {url}: too many redirects")
+                    current_url = urllib.parse.urljoin(current_url, location)
+                    continue
+
+            if resp.status != 200:
+                status, reason = resp.status, resp.reason
+                self._drain_or_drop(key, entry.conn, resp, timeout=timeout, deadline=deadline)
+                raise NetworkError(
+                    f"download failed: {current_url}: HTTP Error {status}: {reason}",
+                    status=status,
+                )
+
+            raw_length = resp.getheader("Content-Length")
+            if resp.chunked and raw_length is not None:
+                self._drop_conn(key, resp)
+                raise UpdateError(f"{current_url}: conflicting Content-Length and Transfer-Encoding")
+            declared: int | None = None
+            if raw_length is not None:
+                length_s = raw_length.strip()
+                declared = _parse_ascii_uint(length_s)
+                if declared is None:
+                    self._drop_conn(key, resp)
+                    raise UpdateError(f"{current_url}: invalid Content-Length {raw_length!r}")
+                if declared > max_bytes:
+                    self._drop_conn(key, resp)
+                    raise UpdateError(
+                        f"{current_url} is larger than the allowed {human_size(max_bytes)}"
+                    )
+                if expected_size is not None and declared != expected_size:
+                    self._drop_conn(key, resp)
+                    raise UpdateError(
+                        f"{current_url}: expected {expected_size} bytes, got {declared}"
+                    )
+
+            digest = hashlib.sha256()
+            total = 0
+            try:
+                with open(dest, "wb") as fh:
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._drop_conn(key, resp)
+                            raise NetworkError(f"download failed: {current_url}: timed out")
+                        sock = self._live_sock(entry.conn, resp)
+                        if sock is not None:
+                            with contextlib.suppress(OSError):
+                                sock.settimeout(min(timeout, remaining))
+                        read_size = min(1 << 20, max(1, byte_limit - total + 1))
+                        try:
+                            chunk = resp.read1(read_size)
+                        except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
+                            self._drop_conn(key, resp)
+                            raise NetworkError(f"download failed: {current_url}: {exc}") from exc
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > byte_limit:
+                            self._drop_conn(key, resp)
+                            if total > max_bytes:
+                                raise UpdateError(
+                                    f"{current_url} is larger than the allowed "
+                                    f"{human_size(max_bytes)}"
+                                )
+                            raise UpdateError(
+                                f"{current_url}: expected {expected_size} bytes, got more"
+                            )
+                        digest.update(chunk)
+                        fh.write(chunk)
+            except OSError as exc:
+                self._drop_conn(key, resp)
+                with contextlib.suppress(OSError):
+                    dest.unlink()
+                raise UpdateError(f"could not write {dest}: {exc}") from exc
+            except BaseException:
+                self._drop_conn(key, resp)
+                with contextlib.suppress(OSError):
+                    dest.unlink()
+                raise
+
+            if declared is not None and total < declared:
+                self._drop_conn(key, resp)
+                with contextlib.suppress(OSError):
+                    dest.unlink()
+                raise NetworkError(
+                    f"download failed: {current_url}: truncated response "
+                    f"({total} of {declared} bytes)"
+                )
+            if resp.will_close or not (resp.isclosed() or resp.length == 0):
+                self._drop_conn(key, resp)
+            else:
+                resp.close()
+            if expected_size is not None and total != expected_size:
+                with contextlib.suppress(OSError):
+                    dest.unlink()
+                raise UpdateError(f"{current_url}: expected {expected_size} bytes, got {total}")
+            return digest.hexdigest()
+
+        raise NetworkError(f"download failed: {url}: too many redirects")
 
 
 def http_get(
@@ -347,35 +701,30 @@ def http_get(
     allow_insecure: bool = False,
     expected_size: int | None = None,
     timeout: float = 30,
+    total_timeout: float | None = None,
+    session: HttpSession | None = None,
 ) -> str:
-    """Download url to dest and return its SHA-256. HTTPS only, size capped."""
-    scheme = urllib.parse.urlsplit(url).scheme
-    if scheme != "https" and not (allow_insecure and scheme == "http"):
-        raise UpdateError(f"refusing to download over {scheme or 'an unknown scheme'}: {url}")
-    opener = urllib.request.build_opener(_https_only_redirects(allow_insecure))
-    request = urllib.request.Request(url, headers={"User-Agent": f"{NAME}/{VERSION}"})
-    digest = hashlib.sha256()
-    total = 0
-    try:
-        with opener.open(request, timeout=timeout) as resp, open(dest, "wb") as fh:
-            length = resp.headers.get("Content-Length", "")
-            if length.isdigit() and int(length) > max_bytes:
-                raise UpdateError(f"{url} is larger than the allowed {human_size(max_bytes)}")
-            while chunk := resp.read(1 << 20):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise UpdateError(f"{url} is larger than the allowed {human_size(max_bytes)}")
-                digest.update(chunk)
-                fh.write(chunk)
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        exc.close()
-        raise NetworkError(f"download failed: {url}: {exc}", status=status) from exc
-    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-        raise NetworkError(f"download failed: {url}: {exc}") from exc
-    if expected_size is not None and total != expected_size:
-        raise UpdateError(f"{url}: expected {expected_size} bytes, got {total}")
-    return digest.hexdigest()
+    """Download url to dest and return its SHA-256. HTTPS only, size and time capped."""
+    if session is not None:
+        return session.get(
+            url,
+            dest,
+            max_bytes=max_bytes,
+            allow_insecure=allow_insecure,
+            expected_size=expected_size,
+            timeout=timeout,
+            total_timeout=total_timeout,
+        )
+    with HttpSession() as one_shot:
+        return one_shot.get(
+            url,
+            dest,
+            max_bytes=max_bytes,
+            allow_insecure=allow_insecure,
+            expected_size=expected_size,
+            timeout=timeout,
+            total_timeout=total_timeout,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -386,9 +735,9 @@ def http_get(
 def _dpkg_order(ch: str) -> int:
     if ch == "~":
         return -1
-    if ch == "" or ch.isdigit():
+    if ch == "" or _is_ascii_digit(ch):
         return 0
-    if ch.isalpha():
+    if ch.isascii() and ch.isalpha():
         return ord(ch)
     return ord(ch) + 256
 
@@ -396,7 +745,9 @@ def _dpkg_order(ch: str) -> int:
 def _compare_fragment(a: str, b: str) -> int:
     i = j = 0
     while i < len(a) or j < len(b):
-        while (i < len(a) and not a[i].isdigit()) or (j < len(b) and not b[j].isdigit()):
+        while (i < len(a) and not _is_ascii_digit(a[i])) or (
+            j < len(b) and not _is_ascii_digit(b[j])
+        ):
             ac = _dpkg_order(a[i] if i < len(a) else "")
             bc = _dpkg_order(b[j] if j < len(b) else "")
             if ac != bc:
@@ -408,14 +759,14 @@ def _compare_fragment(a: str, b: str) -> int:
         while j < len(b) and b[j] == "0":
             j += 1
         first_diff = 0
-        while i < len(a) and a[i].isdigit() and j < len(b) and b[j].isdigit():
+        while i < len(a) and _is_ascii_digit(a[i]) and j < len(b) and _is_ascii_digit(b[j]):
             if not first_diff:
                 first_diff = ord(a[i]) - ord(b[j])
             i += 1
             j += 1
-        if i < len(a) and a[i].isdigit():
+        if i < len(a) and _is_ascii_digit(a[i]):
             return 1
-        if j < len(b) and b[j].isdigit():
+        if j < len(b) and _is_ascii_digit(b[j]):
             return -1
         if first_diff:
             return -1 if first_diff < 0 else 1
@@ -426,8 +777,9 @@ def _split_version(version: str) -> tuple[int, str, str]:
     epoch = 0
     if ":" in version:
         head, _, rest = version.partition(":")
-        if head.isdigit():
-            epoch, version = int(head), rest
+        parsed = _parse_ascii_uint(head)
+        if parsed is not None:
+            epoch, version = parsed, rest
     upstream, _, revision = version.rpartition("-") if "-" in version else (version, "", "")
     return epoch, upstream, revision
 
@@ -455,15 +807,20 @@ def parse_release(text: str) -> tuple[datetime, dict[str, tuple[str, int]]]:
     hashes: dict[str, tuple[str, int]] = {}
     in_sha256 = False
     for line in text.splitlines():
-        if line.startswith("Valid-Until:"):
-            valid_until = line.partition(":")[2].strip()
-        if not line.startswith(" "):
-            in_sha256 = line.startswith("SHA256:")
+        if line[:1] not in {" ", "\t"}:
+            if ":" in line:
+                key, _, value = line.partition(":")
+                key_lower = key.strip().lower()
+                if key_lower == "valid-until":
+                    valid_until = value.strip()
+                in_sha256 = key_lower == "sha256"
+            else:
+                in_sha256 = False
             continue
         if in_sha256:
             parts = line.split()
-            if len(parts) == 3 and parts[1].isdigit():
-                hashes[parts[2]] = (parts[0].lower(), int(parts[1]))
+            if len(parts) == 3 and (parsed_size := _parse_ascii_uint(parts[1])) is not None:
+                hashes[parts[2]] = (parts[0].lower(), parsed_size)
     if not valid_until:
         raise UpdateError("Anthropic's index has no Valid-Until date")
     try:
@@ -471,13 +828,14 @@ def parse_release(text: str) -> tuple[datetime, dict[str, tuple[str, int]]]:
     except (TypeError, ValueError) as exc:
         raise UpdateError(f"unreadable Valid-Until date: {valid_until!r}") from exc
     if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
+        raise UpdateError(f"Valid-Until date has no timezone: {valid_until!r}")
     return expires, hashes
 
 
 def parse_packages(text: str) -> list[dict[str, str]]:
     stanzas: list[dict[str, str]] = []
-    for block in re.split(r"\n\s*\n", text.strip()):
+    normalized = text.replace("\r\n", "\n").strip()
+    for block in re.split(r"\n[ \t]*\n", normalized):
         fields: dict[str, str] = {}
         for line in block.splitlines():
             if line[:1] in {" ", "\t"} or ":" not in line:
@@ -492,23 +850,25 @@ def parse_packages(text: str) -> list[dict[str, str]]:
 def select_latest(stanzas: Sequence[dict[str, str]], arch: str) -> DebPackage:
     best: DebPackage | None = None
     for fields in stanzas:
-        if fields.get("Package") != PACKAGE_NAME or fields.get("Architecture", arch) != arch:
+        lowered = {k.lower(): v for k, v in fields.items()}
+        if lowered.get("package") != PACKAGE_NAME or lowered.get("architecture") != arch:
             continue
-        version = fields.get("Version", "")
-        filename = fields.get("Filename", "")
-        sha256 = fields.get("SHA256", "").lower()
-        size = fields.get("Size", "")
+        version = lowered.get("version", "")
+        filename = lowered.get("filename", "")
+        sha256 = lowered.get("sha256", "").lower()
+        size = lowered.get("size", "")
+        parsed_size = _parse_ascii_uint(size)
         if not (
             VERSION_RE.match(version)
             and FILENAME_RE.match(filename)
             and ".." not in filename
             and SHA256_RE.match(sha256)
-            and size.isdigit()
+            and parsed_size is not None
         ):
             raise UpdateError(
                 f"the package index has a malformed entry for {PACKAGE_NAME} {version}"
             )
-        candidate = DebPackage(version, filename, sha256, int(size))
+        candidate = DebPackage(version, filename, sha256, parsed_size)
         if best is None or compare_versions(candidate.version, best.version) > 0:
             best = candidate
     if best is None:
@@ -568,102 +928,145 @@ def verify_release_detached(
     _check_gpg_signature(proc, fingerprint, "Release.gpg")
 
 
-def resolve_latest(upstream: Upstream, arch: str, work: Path) -> DebPackage:
+def _decompress_packages_gz(path: Path) -> str:
+    with path.open("rb") as raw, gzip.GzipFile(fileobj=raw, mode="rb") as gz:
+        limited = _LimitedReader(
+            gz, MAX_TEXT_BYTES, read_errors=(zlib.error, gzip.BadGzipFile, EOFError)
+        )
+        data = limited.read()
+    return data.decode("utf-8", errors="replace")
+
+
+def resolve_latest(
+    upstream: Upstream, arch: str, work: Path, *, session: HttpSession | None = None
+) -> DebPackage:
     """Verify Anthropic's signed index and return the newest package in it."""
-    key = work / "key.asc"
-    http_get(
-        upstream.key_url, key, max_bytes=MAX_TEXT_BYTES, allow_insecure=upstream.allow_insecure
-    )
-    gnupg = work / "gnupg"
-    gnupg.mkdir(mode=0o700)
-    try:
-        imp = run_command(
-            ["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--import", str(key)]
+    with contextlib.ExitStack() as stack:
+        http = session if session is not None else stack.enter_context(HttpSession())
+        key = work / "key.asc"
+        http_get(
+            upstream.key_url,
+            key,
+            max_bytes=MAX_TEXT_BYTES,
+            allow_insecure=upstream.allow_insecure,
+            session=http,
         )
-        if imp.returncode == 127:
-            raise UpdateError(
-                "gpg is required to verify Anthropic's signature (sudo dnf install gnupg2)"
-            )
-        listing = run_command(
-            [
-                "gpg",
-                "--homedir",
-                str(gnupg),
-                "--batch",
-                "--with-colons",
-                "--fingerprint",
-                "--list-keys",
-            ]
-        )
-        if not re.search(rf"^fpr:+{upstream.key_fingerprint}:", listing.stdout, re.MULTILINE):
-            raise UpdateError("the signing key does not have the expected fingerprint")
-
-        inrelease = work / "InRelease"
-        release = work / "Release"
+        gnupg = work / "gnupg"
+        gnupg.mkdir(mode=0o700)
         try:
-            http_get(
-                f"{upstream.repo_url}/dists/stable/InRelease",
-                inrelease,
+            imp = run_command(
+                ["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--import", str(key)]
+            )
+            if imp.returncode == 127:
+                raise UpdateError(
+                    "gpg is required to verify Anthropic's signature (sudo dnf install gnupg2)"
+                )
+            listing = run_command(
+                [
+                    "gpg",
+                    "--homedir",
+                    str(gnupg),
+                    "--batch",
+                    "--with-colons",
+                    "--fingerprint",
+                    "--list-keys",
+                ]
+            )
+            if not re.search(rf"^fpr:+{upstream.key_fingerprint}:", listing.stdout, re.MULTILINE):
+                raise UpdateError("the signing key does not have the expected fingerprint")
+
+            inrelease = work / "InRelease"
+            release = work / "Release"
+            try:
+                http_get(
+                    f"{upstream.repo_url}/dists/stable/InRelease",
+                    inrelease,
+                    max_bytes=MAX_TEXT_BYTES,
+                    allow_insecure=upstream.allow_insecure,
+                    session=http,
+                )
+            except NetworkError as exc:
+                if exc.status != 404:
+                    raise
+                release_gpg = work / "Release.gpg"
+                http_get(
+                    f"{upstream.repo_url}/dists/stable/Release",
+                    release,
+                    max_bytes=MAX_TEXT_BYTES,
+                    allow_insecure=upstream.allow_insecure,
+                    session=http,
+                )
+                http_get(
+                    f"{upstream.repo_url}/dists/stable/Release.gpg",
+                    release_gpg,
+                    max_bytes=MAX_TEXT_BYTES,
+                    allow_insecure=upstream.allow_insecure,
+                    session=http,
+                )
+                verify_release_detached(gnupg, release_gpg, release, upstream.key_fingerprint)
+            else:
+                verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint)
+        finally:
+            run_command(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], timeout=15)
+
+        expires, hashes = parse_release(release.read_text(encoding="utf-8", errors="replace"))
+        # An expired index may be an old signed copy replayed to hold back updates.
+        if expires < datetime.now(timezone.utc):
+            raise UpdateError(
+                f"Anthropic's index expired on {expires:%Y-%m-%d} (stale mirror or replay)"
+            )
+
+        rel_plain = f"main/binary-{arch}/Packages"
+        rel_gz = f"{rel_plain}.gz"
+        packages_text: str | None = None
+        if rel_gz in hashes:
+            want_sha, want_size = hashes[rel_gz]
+            packages_gz = work / "Packages.gz"
+            try:
+                got = http_get(
+                    f"{upstream.repo_url}/dists/stable/{rel_gz}",
+                    packages_gz,
+                    max_bytes=MAX_TEXT_BYTES,
+                    allow_insecure=upstream.allow_insecure,
+                    expected_size=want_size,
+                    session=http,
+                )
+            except NetworkError as exc:
+                if exc.status != 404 or rel_plain not in hashes:
+                    raise
+            else:
+                if got != want_sha:
+                    raise UpdateError("Packages index checksum mismatch")
+                packages_text = _decompress_packages_gz(packages_gz)
+
+        if packages_text is None:
+            if rel_plain not in hashes:
+                raise UpdateError(f"{rel_plain} is not listed in the signed index")
+            want_sha, want_size = hashes[rel_plain]
+            packages = work / "Packages"
+            got = http_get(
+                f"{upstream.repo_url}/dists/stable/{rel_plain}",
+                packages,
                 max_bytes=MAX_TEXT_BYTES,
                 allow_insecure=upstream.allow_insecure,
+                expected_size=want_size,
+                session=http,
             )
-        except NetworkError as exc:
-            if exc.status != 404:
-                raise
-            release_gpg = work / "Release.gpg"
-            http_get(
-                f"{upstream.repo_url}/dists/stable/Release",
-                release,
-                max_bytes=MAX_TEXT_BYTES,
-                allow_insecure=upstream.allow_insecure,
-            )
-            http_get(
-                f"{upstream.repo_url}/dists/stable/Release.gpg",
-                release_gpg,
-                max_bytes=MAX_TEXT_BYTES,
-                allow_insecure=upstream.allow_insecure,
-            )
-            verify_release_detached(gnupg, release_gpg, release, upstream.key_fingerprint)
-        else:
-            verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint)
-    finally:
-        run_command(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], timeout=15)
-
-    expires, hashes = parse_release(release.read_text(encoding="utf-8", errors="replace"))
-    # An expired index may be an old signed copy replayed to hold back updates.
-    if expires < datetime.now(timezone.utc):
-        raise UpdateError(
-            f"Anthropic's index expired on {expires:%Y-%m-%d} (stale mirror or replay)"
-        )
-
-    rel = f"main/binary-{arch}/Packages"
-    if rel not in hashes:
-        raise UpdateError(f"{rel} is not listed in the signed index")
-    packages = work / "Packages"
-    got = http_get(
-        f"{upstream.repo_url}/dists/stable/{rel}",
-        packages,
-        max_bytes=MAX_TEXT_BYTES,
-        allow_insecure=upstream.allow_insecure,
-    )
-    if got != hashes[rel][0]:
-        raise UpdateError("Packages index checksum mismatch")
-    stanzas = parse_packages(packages.read_text(encoding="utf-8", errors="replace"))
-    return select_latest(stanzas, arch)
+            if got != want_sha:
+                raise UpdateError("Packages index checksum mismatch")
+            packages_text = packages.read_text(encoding="utf-8", errors="replace")
+        stanzas = parse_packages(packages_text)
+        return select_latest(stanzas, arch)
 
 
-def fetch_latest(ctx: Ctx) -> DebPackage:
+def fetch_latest(ctx: Ctx, *, session: HttpSession | None = None) -> DebPackage:
     with tempfile.TemporaryDirectory(prefix="claude-update-") as tmp:
-        return resolve_latest(ctx.upstream, deb_arch(), Path(tmp))
+        return resolve_latest(ctx.upstream, deb_arch(), Path(tmp), session=session)
 
 
 # ---------------------------------------------------------------------------
 # Unpacking a .deb without dpkg
 # ---------------------------------------------------------------------------
-
-
-def _is_ascii_digits(value: str) -> bool:
-    return bool(value) and value.isascii() and value.isdigit()
 
 
 class _BoundedReader(io.RawIOBase):
@@ -1018,7 +1421,9 @@ def validate_layout(root: Path) -> None:
         raise UpdateError(f"the package has no {APP_ID}.desktop (layout changed?)")
 
 
-def stage_package(ctx: Ctx, pkg: DebPackage, stage: Path) -> Path:
+def stage_package(
+    ctx: Ctx, pkg: DebPackage, stage: Path, *, session: HttpSession | None = None
+) -> Path:
     """Download, verify and unpack pkg into stage; return the unpacked root."""
     deb = stage / "package.deb"
     ctx.log(f"downloading {PACKAGE_NAME} {pkg.version} ({human_size(pkg.size)})")
@@ -1029,6 +1434,8 @@ def stage_package(ctx: Ctx, pkg: DebPackage, stage: Path) -> Path:
         allow_insecure=ctx.upstream.allow_insecure,
         expected_size=pkg.size,
         timeout=60,
+        total_timeout=1800,
+        session=session,
     )
     if got != pkg.sha256:
         raise UpdateError("package checksum mismatch")
@@ -1358,6 +1765,7 @@ def timer_enable(ctx: Ctx) -> bool:
         "Type=oneshot\n"
         f"ExecStart={systemd_quote(str(paths.cli))} background-check\n"
         f"SuccessExitStatus={EXIT_TEMPFAIL}\n"
+        "TimeoutStartSec=30m\n"
         "Nice=10\n"
     )
     timer = (
@@ -1472,19 +1880,21 @@ def _install(
     no_timer: bool = False,
     update_only: bool = False,
     pkg: DebPackage | None = None,
+    session: HttpSession | None = None,
 ) -> str | None:
     """Install or update Claude Desktop. Returns installed version, or None on no-op/dry-run."""
     paths = ctx.paths
     if os.geteuid() == 0:
         raise UpdateError("run this as your normal user, not as root")
     guard = contextlib.nullcontext() if dry_run else locked(paths)
-    with guard:
+    with guard, contextlib.ExitStack() as stack:
+        http = session if session is not None else stack.enter_context(HttpSession())
         current = installed_version(paths)
         if update_only and current is None:
             raise UpdateError(f"Claude Desktop is not installed; run: {NAME} install")
         if pkg is None:
             ctx.log("checking Anthropic's signed repository")
-            pkg = fetch_latest(ctx)
+            pkg = fetch_latest(ctx, session=http)
 
         if current == pkg.version and not force:
             ctx.log(f"already up to date ({current})")
@@ -1506,7 +1916,7 @@ def _install(
         old_files = _manifest_home_files(paths, previous, ctx=ctx)
         stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths.app_root))
         try:
-            root = stage_package(ctx, pkg, stage)
+            root = stage_package(ctx, pkg, stage, session=http)
             files, kept_backup = activate(ctx, root, pkg.version)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -1703,17 +2113,18 @@ def cmd_background_check(ctx: Ctx) -> int:
     current = installed_version(paths)
     if current is None:
         return 0
-    pkg = fetch_latest(ctx)
-    if compare_versions(pkg.version, current) <= 0:
-        return 0
-    if load_config(paths, ctx=ctx)["auto_update"]:
-        installed = _install(ctx, update_only=True, pkg=pkg)
-        if installed is not None:
-            notify(
-                f"Claude Desktop updated to {installed}",
-                "Restart Claude to use it." if running_pids(paths) else "",
-            )
-        return 0
+    with HttpSession() as session:
+        pkg = fetch_latest(ctx, session=session)
+        if compare_versions(pkg.version, current) <= 0:
+            return 0
+        if load_config(paths, ctx=ctx)["auto_update"]:
+            installed = _install(ctx, update_only=True, pkg=pkg, session=session)
+            if installed is not None:
+                notify(
+                    f"Claude Desktop updated to {installed}",
+                    "Restart Claude to use it." if running_pids(paths) else "",
+                )
+            return 0
     if installed_version(paths) is None:
         return 0
     with locked(paths):
@@ -1876,21 +2287,22 @@ def same_content(path: Path, source: str) -> bool:
 
 def cmd_verify_upstream(ctx: Ctx, *, download: bool) -> int:
     """Verify the signed index; with --download also check the package layout."""
-    pkg = fetch_latest(ctx)
-    ctx.say(f"signed index ok: {PACKAGE_NAME} {pkg.version} ({human_size(pkg.size)})")
-    if download:
-        cache_base = ctx.paths.cache_dir
-        check_free_space(cache_base)
-        cache_base.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=f"{NAME}-verify-", dir=cache_base) as tmp:
-            root = stage_package(ctx, pkg, Path(tmp))
-            ctx.say("package layout ok")
-            for label, rel in (
-                ("icons", "usr/share/icons/hicolor"),
-                ("mime type", f"{APP_SUBDIR}/resources/linux-mime/{APP_ID}.xml"),
-                ("GNOME search provider", f"{APP_SUBDIR}/resources/gnome-search-provider"),
-            ):
-                ctx.say(f"  {label}: {'present' if (root / rel).exists() else 'absent'}")
+    with HttpSession() as session:
+        pkg = fetch_latest(ctx, session=session)
+        ctx.say(f"signed index ok: {PACKAGE_NAME} {pkg.version} ({human_size(pkg.size)})")
+        if download:
+            cache_base = ctx.paths.cache_dir
+            check_free_space(cache_base)
+            cache_base.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=f"{NAME}-verify-", dir=cache_base) as tmp:
+                root = stage_package(ctx, pkg, Path(tmp), session=session)
+                ctx.say("package layout ok")
+                for label, rel in (
+                    ("icons", "usr/share/icons/hicolor"),
+                    ("mime type", f"{APP_SUBDIR}/resources/linux-mime/{APP_ID}.xml"),
+                    ("GNOME search provider", f"{APP_SUBDIR}/resources/gnome-search-provider"),
+                ):
+                    ctx.say(f"  {label}: {'present' if (root / rel).exists() else 'absent'}")
     return 0
 
 
