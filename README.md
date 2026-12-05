@@ -1,83 +1,226 @@
-# Claude Desktop for Fedora
+<div align="center">
 
-[Русская версия](README.ru.md)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+  <img alt="Claude Desktop for Fedora — User-local verified installer and updater" src="docs/assets/banner-dark.svg" width="100%">
+</picture>
 
-Installer and updater for Anthropic's **official** Claude Desktop on Fedora,
-including Atomic desktops (Silverblue, Kinoite, Bazzite). Everything lives in your
-home directory: no root, no `rpm-ostree` layering, nothing to rebuild.
+<br>
 
-> Unofficial. Not affiliated with or endorsed by Anthropic. See [NOTICE.md](NOTICE.md).
+**English** · [Русский](README.ru.md)
 
-## Install
+**User-local installer and updater for Anthropic's official Claude Desktop on Fedora (`x86_64` & `aarch64`)**
+*Pinned OpenPGP verification · Atomic symlink updates · Native Wayland & GNOME integration · Zero root*
+
+[![Latest release](https://img.shields.io/github/v/release/snaplyze/claude-desktop-fedora?style=flat-square&label=release&color=D97757)](https://github.com/snaplyze/claude-desktop-fedora/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/snaplyze/claude-desktop-fedora/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/snaplyze/claude-desktop-fedora/actions/workflows/ci.yml)
+[![CodeQL](https://img.shields.io/github/actions/workflow/status/snaplyze/claude-desktop-fedora/codeql.yml?branch=main&style=flat-square&label=CodeQL)](https://github.com/snaplyze/claude-desktop-fedora/actions/workflows/codeql.yml)
+[![Fedora Workstation & Atomic](https://img.shields.io/badge/Fedora-Workstation%20%26%20Atomic-3C6EB4?style=flat-square&logo=fedora&logoColor=white)](#fedora-atomic-and-cowork)
+[![Pinned OpenPGP](https://img.shields.io/badge/verified-Pinned%20OpenPGP-2EA043?style=flat-square)](#security-and-trust-chain)
+[![Python 3.10–3.14 stdlib](https://img.shields.io/badge/Python-3.10%E2%80%933.14%20stdlib-3776AB?style=flat-square&logo=python&logoColor=white)](#development-and-verification)
+[![MIT License](https://img.shields.io/badge/license-MIT-6E7681?style=flat-square)](LICENSE)
+
+[Quick Start](#quick-start) · [Highlights](#highlights) · [Security & Trust Chain](#security-and-trust-chain) · [CLI Reference](#cli-reference) · [Updates](#automatic-updates) · [Fedora Atomic & Cowork](#fedora-atomic-and-cowork) · [Desktop](#desktop-integration) · [Uninstall](#uninstall)
+
+</div>
+
+---
+
+> [!NOTE]
+> **Unofficial community project.** Not affiliated with or endorsed by Anthropic.
+> Nothing is repackaged or redistributed — your machine downloads directly from `downloads.claude.ai` and verifies Anthropic's signature locally. See [NOTICE.md](NOTICE.md).
+
+## Quick Start
+
+Install Claude Desktop directly into `~/.local` (no `sudo`, no `rpm-ostree` layering):
 
 ```bash
 curl -fsSL https://github.com/snaplyze/claude-desktop-fedora/releases/latest/download/install.sh | bash
 ```
 
-`install.sh` downloads `claude-update` from the latest release, checks it against
-`SHA256SUMS`, puts it in `~/.local/bin` and runs `claude-update install`.
-Prefer to read first? Clone the repository and run `./install.sh`.
+`install.sh` fetches `claude-update` and `SHA256SUMS` from the latest GitHub Release over HTTPS, verifies the SHA-256 checksum, installs the CLI into `~/.local/bin`, and runs `claude-update install`.
 
-Needs `python3`, `gpg` (package `gnupg2`), `curl` and `sha256sum`. On Fedora they
-are already there.
+Requires `python3` (3.10+), `gpg` (`gnupg2`), `curl`, and `sha256sum` — all preinstalled on Fedora. Ensure `~/.local/bin` is on your `PATH`, then launch **Claude** from your application menu or run `claude-desktop`.
 
-Make sure `~/.local/bin` is on your `PATH`, then start Claude from the app grid
-or with `claude-desktop`.
+<details>
+<summary>Alternative: preview with <code>--dry-run</code> or install from a local clone</summary>
 
-## What it does
+Preview what would be downloaded and verified without modifying anything on disk:
 
-1. Downloads Anthropic's signing key and checks that its fingerprint is the one
-   pinned in `claude-update`.
-2. Verifies that the repository's `InRelease` (or `Release` + `Release.gpg`) is
-   signed by that key and has not expired.
-3. Checks the `Packages` index and then the `.deb` against the signed checksums.
-4. Unpacks the package itself (no `dpkg` needed) into
-   `~/.local/share/claude-desktop-fedora/versions/<version>` and switches the
-   `current` symlink.
-5. Adds a launcher, desktop entry, icons, the `claude://` handler and, on GNOME,
-   the search provider.
+```bash
+curl -fsSL https://github.com/snaplyze/claude-desktop-fedora/releases/latest/download/install.sh | bash -s -- --dry-run
+```
 
-Nothing is redistributed: your machine talks to Anthropic's repository directly.
-The files from the package are used unmodified, apart from the paths in the
-desktop entry and the search-provider service.
+Prefer to audit the code first? Clone the repository and run the local bootstrap shim (trusted user-owned clones run the local `claude-update` directly):
 
-## Commands
+```bash
+git clone https://github.com/snaplyze/claude-desktop-fedora.git
+cd claude-desktop-fedora
+./install.sh
+```
 
-| Command | What it does |
+`install.sh` forwards flags to `claude-update install`: `--dry-run`, `--force`, `--no-timer`, and `-y` / `--yes`.
+
+</details>
+
+---
+
+## Highlights
+
+| Area | What it provides |
 | --- | --- |
-| `claude-update install` | Install Claude Desktop (`--force`, `--dry-run`, `--no-timer`) |
-| `claude-update update` | Install the newest version if there is one |
-| `claude-update check [--json]` | Compare versions; exits with status 100 if an update is available |
-| `claude-update status [--json]` | Installed version, paths, running processes, timer |
-| `claude-update doctor` | Check keyring, tray, Cowork prerequisites and print fixes |
-| `claude-update timer enable\|disable\|status` | Daily background check |
-| `claude-update config --auto-update on\|off` | Install updates automatically instead of notifying |
-| `claude-update cowork` | Set up Cowork prerequisites (QEMU, OVMF, virtiofsd, kvm) |
-| `claude-update self-update` | Update `claude-update` itself from GitHub Releases |
-| `claude-update uninstall` | Remove everything it installed (`--self` also removes the CLI) |
+| **Zero-root & Atomic-native** | Lives entirely under `~/.local` and `~/.config`. Runs identically on Fedora Workstation, Silverblue, Kinoite, and Bazzite with zero `sudo` and zero `rpm-ostree` layering. |
+| **Pinned cryptographic verification** | Authenticity rests on Anthropic's RSA-4096 fingerprint pinned in code — never on TLS or URLs alone — checking `key.asc`, signed `InRelease` / `Release` + `Release.gpg`, `Valid-Until`, `Packages`, and `.deb` size + SHA-256. |
+| **Hardened stdlib unpacker** | Reads the `.deb` `ar` container and compressed data tar directly in Python's standard library (no `dpkg`), extracts only the 3 expected subtrees, rejects traversal/hardlinks/devices/escaping symlinks, drops setuid/setgid bits, and caps total extracted size. |
+| **Safe live upgrades** | Stages on the same filesystem, switches `current` via an atomic symlink swap, and retains the previous / running version directory so an open Claude session keeps working until restart. |
+| **Actionable daily updates** | Ships a `systemd --user` daily timer that sends a desktop notification with a one-click **Update** action, or upgrades silently when `auto_update` is enabled. |
+| **Desktop & Cowork ready** | Native Wayland, Electron sandbox without SUID, icons, `claude://` URI handler, GNOME Shell search provider, automatic dark GTK hint, clean `xdg-open` shim, `doctor` diagnostics, JSON scripting output, and guided Cowork VM setup. |
 
-## Updates
+---
 
-A systemd user timer checks once a day. By default you get a desktop
-notification with an **Update** button (falling back to a plain notification if
-`systemd-run` is unavailable, and skipped quietly when no notification daemon is
-running); `claude-update config --auto-update on` installs updates automatically
-instead. The previous version is kept next to the new one, so a running Claude
-keeps working until you restart it.
+## Security and Trust Chain
 
-## Fedora Atomic
+Every install and update verifies the full chain locally before anything touches the active installation:
 
-The app itself needs nothing beyond your home directory. Cowork runs a VM and
-needs QEMU, UEFI firmware and virtiofsd, which have to be layered:
-`claude-update cowork` prints the exact `rpm-ostree` commands on Atomic systems
-instead of running `dnf`.
+```mermaid
+flowchart LR
+  Repo["downloads.claude.ai"] -->|"HTTPS only"| Key["key.asc"]
+  Key -->|"pinned RSA-4096 FPR"| Sig["InRelease / Release.gpg"]
+  Sig -->|"GOODSIG + VALIDSIG + Valid-Until"| Pkg["Packages"]
+  Pkg -->|"signed SHA-256"| Deb["claude-desktop .deb"]
+  Deb -->|"size + SHA-256 + no downgrade"| Unpack["Hardened stdlib unpack"]
+  Unpack -->|"atomic symlink swap"| Current["~/.local/.../current"]
+```
 
-## Desktops other than GNOME
+- **Pinned primary key:** `31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE` (`Anthropic Claude Code Release Signing <security@anthropic.com>`). There is no environment variable or CLI flag to override it.
+- **Strict transport & anti-replay:** HTTPS only (redirects to non-HTTPS are refused), `Valid-Until` freshness check against replay of old signed indices, and downgrade protection unless `--force` is passed.
+- **Unmodified upstream payload:** Only the desktop entry `Exec=` paths and GNOME search provider D-Bus `Exec=` path are rewritten to point at `~/.local/share/claude-desktop-fedora/current`.
+- **Signed self-updates:** `install.sh` and `claude-update self-update` verify `SHA256SUMS` from GitHub Releases before installing or executing an updated CLI.
 
-The GNOME-specific parts are conditional: the search provider is just a pair of
-files that other desktops ignore, and the launcher only skips the
-global-shortcut request when `XDG_CURRENT_DESKTOP` contains `GNOME`. The dark GTK
-theme hint can be turned off with `CLAUDE_UPDATE_NO_DARK_FIX=1`.
+<details>
+<summary>Verify Anthropic's repository manually & inspect the install layout</summary>
+
+Check Anthropic's live signed index and `.deb` layout without installing anything:
+
+```bash
+claude-update verify-upstream --download
+```
+
+All installed files live under your home directory and are tracked in `manifest.json`:
+
+| Path | Purpose |
+| --- | --- |
+| `~/.local/share/claude-desktop-fedora/versions/<ver>/` | Versioned unpacked Claude Desktop trees |
+| `~/.local/share/claude-desktop-fedora/current` | Relative symlink to the active version |
+| `~/.local/share/claude-desktop-fedora/manifest.json` | Installed version and list of integration files |
+| `~/.local/share/claude-desktop-fedora/shims/xdg-open` | Link opener that clears `CHROME_DESKTOP` |
+| `~/.local/bin/claude-desktop`, `~/.local/bin/claude-update` | App launcher and CLI |
+| `~/.local/share/applications/com.anthropic.Claude.desktop` | Desktop entry & `claude://` URI actions |
+| `~/.local/share/icons/hicolor/`, `mime/packages/`, `gnome-shell/search-providers/`, `dbus-1/services/` | Icons, MIME types, and GNOME search provider |
+| `~/.config/claude-update/config.json` | User settings (`auto_update`, `timer`) |
+| `~/.config/systemd/user/claude-update.{service,timer}` | Daily background check units |
+| `~/.local/state/claude-update/` | Lock file and last notified version |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and implementation details.
+
+</details>
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `claude-update install` | Install Claude Desktop (`--force`, `--dry-run`, `--no-timer`, `-y`) |
+| `claude-update update` | Upgrade to the newest version (`--force`, `--dry-run`) |
+| `claude-update check [--json]` | Compare installed vs. upstream version; exits `100` when an update is available |
+| `claude-update status [--json]` | Show CLI version, installed app path, running PIDs, and timer/config state |
+| `claude-update doctor` | Inspect `PATH`, keyring, tray, and Cowork prerequisites and print fixes |
+| `claude-update timer [enable\|disable\|status]` | Manage the daily `systemd --user` update timer |
+| `claude-update config [--auto-update on\|off]` | View configuration or toggle automatic background upgrades |
+| `claude-update cowork [--dry-run] [-y]` | Set up Cowork VM prerequisites (`qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, `kvm`) |
+| `claude-update self-update` | Update `claude-update` itself from GitHub Releases (`SHA256SUMS` verified) |
+| `claude-update verify-upstream [--download]` | Verify Anthropic's signed repository (and `.deb` layout with `--download`) |
+| `claude-update uninstall` | Remove installed files (`--self` also removes `claude-update`; `--dry-run`, `-y`) |
+
+<details>
+<summary>Exit codes, JSON output, and environment variables</summary>
+
+**Exit codes:** `0` success · `1` error · `75` transient network error · `100` update available (`check`).
+
+**JSON output examples:**
+
+```json
+// claude-update check --json
+{
+  "installed": "18.35363.2",
+  "latest": "18.35363.2",
+  "update_available": false,
+  "arch": "amd64",
+  "size": 195787872
+}
+```
+
+```json
+// claude-update status --json
+{
+  "cli_version": "0.1.0",
+  "installed": "18.35363.2",
+  "app_path": "/home/user/.local/share/claude-desktop-fedora/versions/18.35363.2",
+  "launcher": "/home/user/.local/bin/claude-desktop",
+  "running_pids": [],
+  "timer_active": true,
+  "auto_update": false,
+  "timer_configured": true
+}
+```
+
+**Environment variables:**
+
+| Variable | Effect |
+| --- | --- |
+| `CLAUDE_UPDATE_NO_DARK_FIX=1` | Disable automatic `GTK_THEME=Adwaita:dark` hint in the launcher |
+| `CLAUDE_UPDATE_RELEASE_REPO` | Override `owner/repo` for `install.sh` / `self-update` |
+| `CLAUDE_UPDATE_RELEASE_BASE_URL` | Override HTTPS base URL for `install.sh` / `self-update` |
+
+</details>
+
+---
+
+## Automatic Updates
+
+Installing enables `claude-update.timer` (once daily via `systemd --user`).
+
+- **Notify mode (default):** displays a desktop notification with an **Update** button backed by a transient `systemd-run --user` unit. Falls back to a plain notification if `systemd-run` is unavailable, and skips quietly when no notification daemon is active.
+- **Auto-update mode:** run `claude-update config --auto-update on` to install new versions automatically in the background.
+- **Zero-disruption upgrades:** the previous version stays side-by-side with the new one (and running version directories are never pruned), so an active Claude Desktop window keeps running cleanly until you restart it.
+
+---
+
+## Fedora Atomic and Cowork
+
+Claude Desktop itself requires **nothing outside `$HOME`** on Silverblue, Kinoite, and Bazzite.
+
+Anthropic's **Cowork** feature runs a local VM and requires `qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, the `vhost_vsock` kernel module, and `kvm` group membership (`x86_64` only):
+
+```bash
+claude-update cowork --dry-run   # inspect commands first
+claude-update cowork             # guided setup
+```
+
+> [!TIP]
+> On Fedora Atomic systems (`/run/ostree-booted`), `claude-update cowork` never invokes `dnf` or `sudo` — it detects Atomic automatically and prints the exact `rpm-ostree install`, `vhost_vsock`, and `usermod` commands to run before rebooting.
+
+---
+
+## Desktop Integration
+
+- **Wayland & Sandbox:** launches natively on Wayland with Electron's user-namespace sandbox enabled (`chrome-sandbox` is unpacked `0755`, no setuid bit).
+- **Links, Icons & Tray:** registers hicolor icons, `claude://` URI handling, custom MIME types (`*.mcpb`, `*.dxt`, `*.skill`), system tray support, and a clean `xdg-open` shim so external links open in your default browser.
+- **GNOME & Other Desktops:** GNOME-specific pieces stay out of the way on KDE Plasma, Sway, Hyprland, and other compositors — the search provider is ignored outside GNOME, and the global-shortcut flag is only applied when `XDG_CURRENT_DESKTOP` contains `GNOME`. Automatic dark GTK theme detection can be disabled via `CLAUDE_UPDATE_NO_DARK_FIX=1`.
+
+---
 
 ## Uninstall
 
@@ -85,28 +228,36 @@ theme hint can be turned off with `CLAUDE_UPDATE_NO_DARK_FIX=1`.
 claude-update uninstall
 ```
 
-Only files listed in the install manifest are removed. Your sign-in and chats in
-`~/.config/Claude` are kept.
+To also remove `claude-update` itself:
 
-## Status
+```bash
+claude-update uninstall --self
+```
 
-Version 0.1.0. The signature chain, unpacking and the install/update/uninstall
-flows are covered by tests against a mock repository signed with a throwaway
-key. A weekly workflow runs `claude-update verify-upstream --download` against
-Anthropic's real repository to catch changes in its layout early.
+> [!IMPORTANT]
+> Uninstall deletes **only** paths recorded in `manifest.json` inside `$HOME` and refuses to run while Claude Desktop is open. Your Anthropic sign-in and chats in `~/.config/Claude` are always preserved.
 
-Claude Desktop for Linux is Anthropic's beta. If Anthropic changes the package
-layout, `claude-update` refuses to install rather than guessing.
+---
 
-## Development
+## Development and Verification
+
+- **Offline test suite:** 121 unit and integration tests running against a real Ed25519-signed mock APT repository on `127.0.0.1` across Python `3.10`–`3.14` ([ci.yml](.github/workflows/ci.yml)).
+- **Static analysis & linting:** `ruff`, `shellcheck`, `bash -n`, and GitHub CodeQL for Python and GitHub Actions ([codeql.yml](.github/workflows/codeql.yml)).
+- **Live upstream monitor:** weekly scheduled workflow running `claude-update verify-upstream --download` against `downloads.claude.ai` to catch upstream layout changes early ([upstream-smoke-test.yml](.github/workflows/upstream-smoke-test.yml)).
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
 make check
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> [!NOTE]
+> Claude Desktop for Linux is Anthropic's beta. If Anthropic changes the package layout, `claude-update` refuses to install rather than guessing.
+
+**Documentation:** [Architecture](docs/ARCHITECTURE.md) · [Upstream Notes](docs/UPSTREAM-NOTES.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Releasing](docs/RELEASING.md)
+
+---
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Released under the **MIT License** — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Claude and Claude Desktop remain proprietary software of Anthropic.
