@@ -15,10 +15,17 @@
 
 ### Bootstrap shims
 
-`install.sh` and `uninstall.sh` fetch `claude-update` and `SHA256SUMS` from the latest
-GitHub release over HTTPS, verify the checksum, and run the CLI. From a trusted local
-clone (user-owned, not a symlink, not world-writable) they use the sibling
-`claude-update` instead.
+`install.sh` uses a sibling `claude-update` when run from a trusted local clone
+(user-owned, not a symlink, not world-writable) and no `CLAUDE_UPDATE_RELEASE_BASE_URL`
+override is set; otherwise it downloads `claude-update` and `SHA256SUMS` from the
+configured HTTPS base URL or the latest GitHub release, verifies the checksum, and runs
+the CLI.
+
+`uninstall.sh` prefers an already installed `~/.local/bin/claude-update`, then a
+trusted sibling `claude-update` in a local clone, then `claude-update` on `PATH`
+(unless `CLAUDE_UPDATE_RELEASE_BASE_URL` is set), falling back to downloading and
+verifying `claude-update` and `SHA256SUMS` from the configured HTTPS base URL or the
+latest GitHub release.
 
 ### `claude-update`
 
@@ -62,7 +69,7 @@ leave the app are skipped; setuid/setgid bits are dropped; total size is capped.
 | --- | --- |
 | `~/.local/share/claude-desktop-fedora/versions/<version>/` | One unpacked app per version |
 | `~/.local/share/claude-desktop-fedora/current` | Relative symlink to the active version |
-| `~/.local/share/claude-desktop-fedora/manifest.json` | Version and every file installed outside the app directory |
+| `~/.local/share/claude-desktop-fedora/manifest.json` | Version metadata and desktop/launcher integration files installed outside the app directory |
 | `~/.local/share/claude-desktop-fedora/shims/xdg-open` | Link opener that drops `CHROME_DESKTOP` |
 | `~/.local/bin/claude-desktop`, `~/.local/bin/claude-update` | Launcher and CLI |
 | `~/.local/share/applications/com.anthropic.Claude.desktop` | Desktop entry |
@@ -77,7 +84,7 @@ leave the app are skipped; setuid/setgid bits are dropped; total size is capped.
 2. Stage under `app_root/.staging-*` (same filesystem as the target, not tmpfs).
 3. Download, verify, unpack, validate the layout.
 4. Move the app into `versions/<version>`, write integration files, swap `current`.
-5. Write the manifest, keep the new and the previous version, prune the rest.
+5. Write the manifest, keep the new, the previous, and any currently running version directories, prune the rest.
 
 Any failure before step 4 leaves the existing installation as it was.
 

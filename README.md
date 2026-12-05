@@ -95,8 +95,8 @@ flowchart LR
 
 - **Pinned primary key:** `31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE` (`Anthropic Claude Code Release Signing <security@anthropic.com>`). There is no environment variable or CLI flag to override it.
 - **Strict transport & anti-replay:** HTTPS only (redirects to non-HTTPS are refused), `Valid-Until` freshness check against replay of old signed indices, and downgrade protection unless `--force` is passed.
-- **Unmodified upstream payload:** Only the desktop entry `Exec=` paths and GNOME search provider D-Bus `Exec=` path are rewritten to point at `~/.local/share/claude-desktop-fedora/current`.
-- **Signed self-updates:** `install.sh` and `claude-update self-update` verify `SHA256SUMS` from GitHub Releases before installing or executing an updated CLI.
+- **Unmodified upstream payload:** Only the desktop entry `Exec=` (and `TryExec=`, if present) paths are rewritten to the `~/.local/bin/claude-desktop` launcher, and the GNOME search provider D-Bus `Exec=` path is rewritten to `~/.local/share/claude-desktop-fedora/current`.
+- **Checksum-verified self-updates:** `install.sh` and `claude-update self-update` verify `SHA256SUMS` from GitHub Releases over HTTPS before installing or replacing the CLI.
 
 <details>
 <summary>Verify Anthropic's repository manually & inspect the install layout</summary>
@@ -107,7 +107,7 @@ Check Anthropic's live signed index and `.deb` layout without installing anythin
 claude-update verify-upstream --download
 ```
 
-All installed files live under your home directory and are tracked in `manifest.json`:
+All installed files live under your home directory; desktop and launcher integration files are tracked in `manifest.json`:
 
 | Path | Purpose |
 | --- | --- |
@@ -142,7 +142,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and i
 | `claude-update cowork [--dry-run] [-y]` | Set up Cowork VM prerequisites (`qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, `kvm`) |
 | `claude-update self-update` | Update `claude-update` itself from GitHub Releases (`SHA256SUMS` verified) |
 | `claude-update verify-upstream [--download]` | Verify Anthropic's signed repository (and `.deb` layout with `--download`) |
-| `claude-update uninstall` | Remove installed files (`--self` also removes `claude-update`; `--dry-run`, `-y`) |
+| `claude-update uninstall` | Remove installed files (`--self` / `--purge` also removes `claude-update`; `--dry-run`, `-y`) |
 
 <details>
 <summary>Exit codes, JSON output, and environment variables</summary>
@@ -181,8 +181,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and i
 | Variable | Effect |
 | --- | --- |
 | `CLAUDE_UPDATE_NO_DARK_FIX=1` | Disable automatic `GTK_THEME=Adwaita:dark` hint in the launcher |
-| `CLAUDE_UPDATE_RELEASE_REPO` | Override `owner/repo` for `install.sh` / `self-update` |
-| `CLAUDE_UPDATE_RELEASE_BASE_URL` | Override HTTPS base URL for `install.sh` / `self-update` |
+| `CLAUDE_UPDATE_RELEASE_REPO` | Override `owner/repo` for `install.sh`, `uninstall.sh`, and `self-update` |
+| `CLAUDE_UPDATE_RELEASE_BASE_URL` | Override HTTPS base URL for `install.sh`, `uninstall.sh`, and `self-update` |
 
 </details>
 
@@ -235,7 +235,7 @@ claude-update uninstall --self
 ```
 
 > [!IMPORTANT]
-> Uninstall deletes **only** paths recorded in `manifest.json` inside `$HOME` and refuses to run while Claude Desktop is open. Your Anthropic sign-in and chats in `~/.config/Claude` are always preserved.
+> Uninstall removes desktop/launcher integration files recorded in `manifest.json` inside `$HOME`, the installer's own directories (`~/.local/share/claude-desktop-fedora`, `~/.config/claude-update`, `~/.local/state/claude-update`), the `claude-update.{service,timer}` units (and `~/.local/bin/claude-update` with `--self`/`--purge`), and refuses to run while Claude Desktop is open. Your Anthropic sign-in and chats in `~/.config/Claude` are always preserved.
 
 ---
 
