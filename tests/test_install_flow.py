@@ -364,6 +364,76 @@ class CheckAndStatusTests(CliTestCase):
         self.assertIn("Claude Desktop: 1.0.0", text)
         self.assertIn("Background checks: on (notify only)", text)
 
+    def test_check_json_not_installed_current_and_update_available(self) -> None:
+        self.repo.publish("1.0.0")
+        self.assertEqual(self.main("check", "--json"), 0, self.err.getvalue())
+        data = json.loads(self.out.getvalue())
+        self.assertEqual(data["installed"], None)
+        self.assertEqual(data["latest"], "1.0.0")
+        self.assertIs(data["update_available"], False)
+        self.assertEqual(data["arch"], cli.deb_arch())
+        self.assertIsInstance(data["size"], int)
+        self.assertGreater(data["size"], 0)
+
+        self.main("install")
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(self.main("check", "--json"), 0)
+        data = json.loads(self.out.getvalue())
+        self.assertEqual(data["installed"], "1.0.0")
+        self.assertEqual(data["latest"], "1.0.0")
+        self.assertIs(data["update_available"], False)
+
+        self.repo.publish("1.1.0")
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(self.main("check", "--json"), cli.EXIT_UPDATE_AVAILABLE)
+        data = json.loads(self.out.getvalue())
+        self.assertEqual(data["installed"], "1.0.0")
+        self.assertEqual(data["latest"], "1.1.0")
+        self.assertIs(data["update_available"], True)
+
+    def test_status_json_installed_and_not_installed(self) -> None:
+        self.tools.timer_active = False
+        self.assertEqual(self.main("status", "--json"), 0)
+        data = json.loads(self.out.getvalue())
+        self.assertEqual(
+            data,
+            {
+                "cli_version": cli.VERSION,
+                "installed": None,
+                "app_path": None,
+                "launcher": None,
+                "running_pids": [],
+                "timer_active": False,
+                "auto_update": False,
+                "timer_configured": True,
+            },
+        )
+
+        self.tools.timer_active = True
+        self.repo.publish("1.0.0")
+        self.main("install")
+        self.main("config", "--auto-update", "on")
+        self.out.truncate(0)
+        self.out.seek(0)
+        with mock.patch.object(cli, "running_pids", return_value=[42, 99]):
+            self.assertEqual(self.main("status", "--json"), 0)
+        data = json.loads(self.out.getvalue())
+        self.assertEqual(
+            data,
+            {
+                "cli_version": cli.VERSION,
+                "installed": "1.0.0",
+                "app_path": str(self.paths.current.resolve()),
+                "launcher": str(self.paths.launcher),
+                "running_pids": [42, 99],
+                "timer_active": True,
+                "auto_update": True,
+                "timer_configured": True,
+            },
+        )
+
     def test_verify_upstream_with_download(self) -> None:
         self.repo.publish("1.0.0")
         self.assertEqual(self.main("verify-upstream", "--download"), 0, self.err.getvalue())

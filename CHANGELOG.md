@@ -10,8 +10,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `claude-update` CLI (single-file Python, standard library only) with
-  `install`, `update`, `check`, `status`, `doctor`, `timer`, `config`,
-  `cowork`, `self-update`, `uninstall` and `verify-upstream`.
+  `install`, `update`, `check [--json]`, `status [--json]`, `doctor`, `timer`,
+  `config`, `cowork`, `self-update`, `uninstall` and `verify-upstream`.
 - Installs Anthropic's official Claude Desktop into `~/.local` without sudo,
   from Anthropic's signed APT repository. The signing key fingerprint is
   pinned; `InRelease` (with HTTP 404 fallback to `Release` + `Release.gpg`),

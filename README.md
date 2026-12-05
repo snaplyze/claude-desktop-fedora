@@ -45,8 +45,8 @@ desktop entry and the search-provider service.
 | --- | --- |
 | `claude-update install` | Install Claude Desktop (`--force`, `--dry-run`, `--no-timer`) |
 | `claude-update update` | Install the newest version if there is one |
-| `claude-update check` | Compare versions; exits with status 100 if an update is available |
-| `claude-update status` | Installed version, paths, running processes, timer |
+| `claude-update check [--json]` | Compare versions; exits with status 100 if an update is available |
+| `claude-update status [--json]` | Installed version, paths, running processes, timer |
 | `claude-update doctor` | Check keyring, tray, Cowork prerequisites and print fixes |
 | `claude-update timer enable\|disable\|status` | Daily background check |
 | `claude-update config --auto-update on\|off` | Install updates automatically instead of notifying |

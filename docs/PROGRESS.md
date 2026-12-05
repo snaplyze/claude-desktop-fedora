@@ -39,20 +39,23 @@ Last updated: 2026-12-05
 - **Phase 4A — Python 3.10–3.14 compatibility** (`11c32b3`):
   - Found and fixed bug in `test_no_leftovers_from_the_template` scanning `.venv` (which contains Python's built-in easter egg and tripped local venv runs).
   - Verified full 111-test suite + `py_compile` + `requirements-test.txt` on Python `3.10.22`, `3.11.17`, `3.12.15`, `3.13.16`, `3.14.8` (via `uv run --no-project`) and system `3.15.2` — all `OK`.
-- **Phase 4B — Actionable update notification (`notify-send -A`)**:
+- **Phase 4B — Actionable update notification (`notify-send -A`)** (`164a972`):
   - Added compact `has_notification_daemon`, `notify_update` (transient `systemd-run --user` unit + non-blocking fallback), and `_notify-wait` (runs `claude-update update` on `"update"` click with follow-up success/failure notification; skips notification and marker when daemon or `notify-send` is missing).
   - Verified `has_notification_daemon() == True` and `notify-send -A "update=Update"` on live Fedora 45 / Umbriel daemon; added 7 new tests.
+- **Phase 4C — Atomic, `cowork`, and `dnf5`** (`bf86cac`):
+  - Verified `COWORK_PACKAGES` on Fedora 45 via `dnf5 repoquery` (`qemu-system-x86-core-2:11.1.3-1.fc45.x86_64`, `edk2-ovmf-20261117-3.fc45.noarch`, `virtiofsd-1.15.0-1.fc45.x86_64`), checked file paths (`/usr/bin/qemu-system-x86_64`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd`, `/usr/libexec/virtiofsd`), and verified `dnf install -y` syntax on `dnf5 5.4.8.0`.
+  - Simulated Atomic (`/run/ostree-booted`) in `registry.fedoraproject.org/fedora:45` `podman` container (`cowork`, `doctor`, `install --dry-run` against real Anthropic); fixed `cowork_steps()` falling back to `pwd.getpwuid(os.getuid()).pw_name` when `USER` is unset. (Full Silverblue/Kinoite VM boot/layering not tested here.)
+- **Phase 4D — `check --json` and `status --json`**:
+  - Added `--json` flag to `check` (preserving exit code `100` on update available) and `status`; documented in `README.md` and `CHANGELOG.md`.
+  - Verified with unit tests and live runs against real Anthropic in isolated temp `HOME`.
 
 ## In progress
 
-- **Phase 4C — Atomic, `cowork`, and `dnf5`**:
-  - Verify `COWORK_PACKAGES` via `dnf5 repoquery`, check `dnf5` syntax, and test Atomic mode in a `podman` container with `/run/ostree-booted`.
+- **Phase 4E — `README.ru.md`**:
+  - Add Russian README mirroring `README.md` and link from `README.md`.
 
 ## Next
 
-- 4D: `check --json` and `status --json`.
-- 4D: `check --json` and `status --json`.
-- 4E: `README.ru.md`.
 - 4F: Release `0.1.0` dry-run preparation (no tag, no push, no GitHub release).
 
 ## Open questions / Rulings

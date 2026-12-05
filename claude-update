@@ -1251,30 +1251,62 @@ def write_manifest(paths: Paths, version: str, files: list[Path], previous_dir: 
     write_file_atomic(paths.manifest, json.dumps(data, indent=2) + "\n")
 
 
-def cmd_check(ctx: Ctx) -> int:
+def cmd_check(ctx: Ctx, *, as_json: bool = False) -> int:
     pkg = fetch_latest(ctx)
     current = installed_version(ctx.paths)
-    ctx.say(f"installed: {current or 'not installed'}")
-    ctx.say(f"latest:    {pkg.version}")
-    if current and compare_versions(pkg.version, current) > 0:
-        ctx.say(f"An update is available: run {NAME} update")
-        return EXIT_UPDATE_AVAILABLE
-    return 0
+    update_available = bool(current and compare_versions(pkg.version, current) > 0)
+    if as_json:
+        ctx.say(
+            json.dumps(
+                {
+                    "installed": current,
+                    "latest": pkg.version,
+                    "update_available": update_available,
+                    "arch": deb_arch(),
+                    "size": pkg.size,
+                },
+                indent=2,
+            )
+        )
+    else:
+        ctx.say(f"installed: {current or 'not installed'}")
+        ctx.say(f"latest:    {pkg.version}")
+        if update_available:
+            ctx.say(f"An update is available: run {NAME} update")
+    return EXIT_UPDATE_AVAILABLE if update_available else 0
 
 
-def cmd_status(ctx: Ctx) -> int:
+def cmd_status(ctx: Ctx, *, as_json: bool = False) -> int:
     paths = ctx.paths
     current = installed_version(paths)
+    pids = running_pids(paths) if current else []
+    config = load_config(paths)
+    active = timer_active()
+    if as_json:
+        ctx.say(
+            json.dumps(
+                {
+                    "cli_version": VERSION,
+                    "installed": current,
+                    "app_path": str(paths.current.resolve()) if current else None,
+                    "launcher": str(paths.launcher) if current else None,
+                    "running_pids": pids,
+                    "timer_active": active,
+                    "auto_update": config["auto_update"],
+                    "timer_configured": config["timer"],
+                },
+                indent=2,
+            )
+        )
+        return 0
     ctx.say(f"{NAME} {VERSION}")
     ctx.say(f"Claude Desktop: {current or 'not installed'}")
     if current:
         ctx.say(f"  app:      {paths.current.resolve()}")
         ctx.say(f"  launcher: {paths.launcher}")
-        pids = running_pids(paths)
         ctx.say(f"  running:  {', '.join(map(str, pids)) if pids else 'no'}")
-    config = load_config(paths)
     mode = "install automatically" if config["auto_update"] else "notify only"
-    ctx.say(f"Background checks: {'on' if timer_active() else 'off'} ({mode})")
+    ctx.say(f"Background checks: {'on' if active else 'off'} ({mode})")
     return 0
 
 
@@ -1673,10 +1705,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="verify and report without changing anything"
     )
 
-    sub.add_parser(
+    p = sub.add_parser(
         "check", help=f"Check for updates (exit status {EXIT_UPDATE_AVAILABLE} if one is available)"
     )
-    sub.add_parser("status", help="Show the installed version, paths and running processes")
+    p.add_argument("--json", dest="as_json", action="store_true", help="output as JSON")
+    p = sub.add_parser("status", help="Show the installed version, paths and running processes")
+    p.add_argument("--json", dest="as_json", action="store_true", help="output as JSON")
     sub.add_parser("doctor", help="Check the setup and print fixes")
     sub.add_parser("self-update", help=f"Update {NAME} from GitHub Releases")
 
@@ -1737,9 +1771,9 @@ def main(
             case "update":
                 return cmd_install(ctx, force=args.force, dry_run=args.dry_run, update_only=True)
             case "check":
-                return cmd_check(ctx)
+                return cmd_check(ctx, as_json=args.as_json)
             case "status":
-                return cmd_status(ctx)
+                return cmd_status(ctx, as_json=args.as_json)
             case "doctor":
                 return cmd_doctor(ctx)
             case "self-update":
