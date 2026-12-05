@@ -1,0 +1,87 @@
+# Architecture
+
+## Goals
+
+- **No root for normal use.** The app, launcher, icons and state live in the home directory.
+- **Fedora Atomic friendly.** Nothing is layered; `cowork` only prints the layering commands there.
+- **Verified end to end.** Authenticity comes from a signing-key fingerprint pinned in
+  the code, never from a URL or TLS alone.
+- **Safe updates.** A new version is unpacked beside the old one and activated with an
+  atomic symlink swap; a failure leaves the old install untouched.
+- **Small dependency surface.** The CLI uses only the Python standard library plus the
+  `gpg` binary (OpenPGP is not in the standard library).
+
+## Components
+
+### Bootstrap shims
+
+`install.sh` and `uninstall.sh` fetch `claude-update` and `SHA256SUMS` from the latest
+GitHub release over HTTPS, verify the checksum, and run the CLI. From a trusted local
+clone (user-owned, not a symlink, not world-writable) they use the sibling
+`claude-update` instead.
+
+### `claude-update`
+
+A single-file Python CLI.
+
+| Area | Functions |
+| --- | --- |
+| Trust chain | `resolve_latest`, `verify_inrelease`, `parse_release`, `parse_packages`, `select_latest` |
+| Unpacking | `extract_ar_data_member`, `extract_data_archive`, `validate_layout` |
+| Install | `cmd_install`, `activate`, `install_integration`, `install_launchers` |
+| Background | `timer_enable`, `cmd_background_check`, `notify` |
+
+## Trust chain
+
+1. `key.asc` is imported into a throw-away `GNUPGHOME`; its fingerprint must equal
+   `KEY_FINGERPRINT`.
+2. `InRelease` is verified with `gpg --decrypt`; the status output must contain a
+   `VALIDSIG` whose primary key is the pinned fingerprint and a matching `GOODSIG`.
+   A second key placed in `key.asc` therefore cannot sign for Anthropic.
+3. `Valid-Until` must be in the future (stops replay of an old signed index).
+4. The SHA-256 of `Packages` must match the signed `Release` entry.
+5. The chosen `Filename`, `Version`, `SHA256` and `Size` are validated against strict
+   patterns; the highest version by Debian ordering wins.
+6. The `.deb` must match the size and SHA-256 from `Packages`.
+7. Downgrades are refused unless `--force` is given.
+
+## Unpacking
+
+The `.deb` is an `ar` archive; the data member is read directly. Only
+`usr/lib/claude-desktop`, `usr/share/icons/hicolor` and the `.desktop` file are
+extracted. `..` components abort the install; hard links, devices and symlinks that
+leave the app are skipped; setuid/setgid bits are dropped; total size is capped.
+
+## Install layout
+
+| Path | Purpose |
+| --- | --- |
+| `~/.local/share/claude-desktop-fedora/versions/<version>/` | One unpacked app per version |
+| `~/.local/share/claude-desktop-fedora/current` | Relative symlink to the active version |
+| `~/.local/share/claude-desktop-fedora/manifest.json` | Version and every file installed outside the app directory |
+| `~/.local/share/claude-desktop-fedora/shims/xdg-open` | Link opener that drops `CHROME_DESKTOP` |
+| `~/.local/bin/claude-desktop`, `~/.local/bin/claude-update` | Launcher and CLI |
+| `~/.local/share/applications/com.anthropic.Claude.desktop` | Desktop entry |
+| `~/.local/share/icons/hicolor/`, `mime/packages/`, `gnome-shell/search-providers/`, `dbus-1/services/` | Integration files |
+| `~/.config/claude-update/config.json` | `auto_update`, `timer` |
+| `~/.config/systemd/user/claude-update.{service,timer}` | Background check |
+| `~/.local/state/claude-update/` | Lock file, last notified version |
+
+## Install flow
+
+1. Take the lock; verify the signed index; compare versions.
+2. Stage under `app_root/.staging-*` (same filesystem as the target, not tmpfs).
+3. Download, verify, unpack, validate the layout.
+4. Move the app into `versions/<version>`, write integration files, swap `current`.
+5. Write the manifest, keep the new and the previous version, prune the rest.
+
+Any failure before step 4 leaves the existing installation as it was.
+
+## Testing
+
+`tests/support.py` builds a real signed APT repository (throwaway ed25519 key, `ar`
+archive with an `xz` data tarball) and serves it on `127.0.0.1`. Tests cover each link of
+the trust chain, hostile archives, the install/update/uninstall flows, the launcher
+scripts (run for real against a fake app) and the workflows. The `Upstream` object lets
+tests point the CLI at the mock; there is no environment override for the key
+fingerprint.

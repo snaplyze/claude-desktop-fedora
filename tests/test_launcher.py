@@ -1,0 +1,112 @@
+"""Run the generated launcher and xdg-open shim against a fake app."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import unittest
+from pathlib import Path
+
+if __package__:
+    from .support import CliTestCase
+else:
+    from support import CliTestCase
+
+
+class LauncherTests(CliTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo.publish("1.0.0")
+        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        self.fakebin = self.tmp / "fakebin"
+        self.fakebin.mkdir()
+
+    def fake_tool(self, name: str, body: str) -> None:
+        path = self.fakebin / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def launch(self, *args: str, **env: str) -> dict[str, str]:
+        full_env = {"PATH": f"{self.fakebin}:/usr/bin:/bin", "HOME": str(self.paths.home)}
+        full_env.update(env)
+        proc = subprocess.run(
+            [str(self.paths.launcher), *args],
+            env=full_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return dict(line.partition("=")[::2] for line in proc.stdout.splitlines())
+
+    def test_arguments_are_passed_through(self) -> None:
+        result = self.launch("claude://login?x=1", "two words")
+        self.assertEqual(result["args"], "claude://login?x=1 two words")
+
+    def test_dark_gnome_gets_a_dark_gtk_theme(self) -> None:
+        self.fake_tool("gsettings", "echo \"'prefer-dark'\"")
+        self.assertEqual(self.launch()["GTK_THEME"], "Adwaita:dark")
+
+    def test_light_gnome_is_left_alone(self) -> None:
+        self.fake_tool("gsettings", "echo \"'default'\"")
+        self.assertEqual(self.launch()["GTK_THEME"], "")
+
+    def test_no_gsettings_is_fine(self) -> None:
+        self.assertEqual(self.launch()["GTK_THEME"], "")
+
+    def test_user_theme_wins(self) -> None:
+        self.fake_tool("gsettings", "echo \"'prefer-dark'\"")
+        self.assertEqual(self.launch(GTK_THEME="Mine")["GTK_THEME"], "Mine")
+
+    def test_dark_fix_can_be_disabled(self) -> None:
+        self.fake_tool("gsettings", "echo \"'prefer-dark'\"")
+        self.assertEqual(self.launch(CLAUDE_UPDATE_NO_DARK_FIX="1")["GTK_THEME"], "")
+
+    def test_gnome_skips_the_global_shortcut_request(self) -> None:
+        self.assertIn(
+            "--disable-features=GlobalShortcutsPortal",
+            self.launch(XDG_CURRENT_DESKTOP="GNOME")["args"],
+        )
+        self.assertNotIn("GlobalShortcutsPortal", self.launch(XDG_CURRENT_DESKTOP="KDE")["args"])
+        self.assertNotIn(
+            "GlobalShortcutsPortal", self.launch(XDG_CURRENT_DESKTOP="Hyprland")["args"]
+        )
+
+    def test_shim_dir_is_first_on_path(self) -> None:
+        self.assertTrue(self.launch()["PATH"].startswith(str(self.paths.shim_dir) + ":"))
+
+    def test_xdg_open_shim_drops_chrome_desktop_and_does_not_recurse(self) -> None:
+        self.fake_tool("xdg-open", 'echo "opened:$1 CD=${CHROME_DESKTOP:-}"')
+        env = {
+            "PATH": f"{self.paths.shim_dir}:{self.fakebin}:/usr/bin:/bin",
+            "CHROME_DESKTOP": "com.anthropic.Claude.desktop",
+        }
+        proc = subprocess.run(
+            [str(self.paths.shim_dir / "xdg-open"), "https://example.invalid"],
+            env=env, text=True, capture_output=True, check=True, timeout=10,
+        )  # fmt: skip
+        self.assertEqual(proc.stdout.strip(), "opened:https://example.invalid CD=")
+
+    def test_paths_with_spaces(self) -> None:
+        spaced = self.tmp / "my home"
+        spaced.mkdir()
+        from support import cli  # noqa: PLC0415
+
+        paths = cli.Paths(spaced, spaced / "d", spaced / "c", spaced / "s")
+        cli.install_launchers(paths)
+        (paths.current).parent.mkdir(parents=True, exist_ok=True)
+        real = paths.app_root / "versions" / "x"
+        real.mkdir(parents=True)
+        (real / "claude-desktop").write_text("#!/bin/sh\necho ok:$*\n")
+        (real / "claude-desktop").chmod(0o755)
+        os.symlink("versions/x", paths.current)
+        proc = subprocess.run(
+            [str(paths.launcher), "a b"],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(spaced)},
+            text=True, capture_output=True, check=True,
+        )  # fmt: skip
+        self.assertEqual(proc.stdout.strip(), "ok:a b")
+        self.assertTrue(Path(paths.shim_dir / "xdg-open").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project follows [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-05
+
+### Added
+
+- `claude-update` CLI (single-file Python, standard library only) with
+  `install`, `update`, `check`, `status`, `doctor`, `timer`, `config`,
+  `cowork`, `self-update`, `uninstall` and `verify-upstream`.
+- Installs Anthropic's official Claude Desktop into `~/.local` without sudo,
+  from Anthropic's signed APT repository. The signing key fingerprint is
+  pinned; `InRelease`, `Valid-Until`, `Packages` and package checksums are
+  all verified, and the package is unpacked without `dpkg`.
+- Versioned install layout with an atomic `current` symlink swap; the previous
+  version is kept so a running Claude is not pulled out from under itself.
+- Manifest-based uninstall that removes only files this tool installed.
+- Daily systemd user timer: notify by default, optional automatic updates.
+- Fedora Atomic aware `cowork` command (prints `rpm-ostree` steps instead of
+  running `dnf`).
+- `install.sh` / `uninstall.sh` bootstrap shims with SHA-256 verification,
+  CI, CodeQL, release workflow and a weekly upstream smoke test.

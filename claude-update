@@ -1,0 +1,1593 @@
+#!/usr/bin/env python3
+"""Installer and updater for Anthropic's official Claude Desktop on Fedora."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import IO, Any
+
+VERSION = "0.1.0"
+DEFAULT_REPO = "snaplyze/claude-desktop-fedora"
+
+NAME = "claude-update"
+APP_ID = "com.anthropic.Claude"
+PACKAGE_NAME = "claude-desktop"
+
+# Anthropic's signed APT repository. The key fingerprint is pinned here, so
+# the authenticity of everything we install does not depend on the URLs.
+APT_BASE_URL = "https://downloads.claude.ai/claude-desktop/apt/stable"
+KEY_URL = "https://downloads.claude.ai/claude-desktop/key.asc"
+KEY_FINGERPRINT = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+
+VERSION_RE = re.compile(r"^[0-9][A-Za-z0-9.+~:-]{0,63}$")
+FILENAME_RE = re.compile(r"^pool/main/c/claude-desktop/[A-Za-z0-9._+~%-]+\.deb$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+RELEASE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+CLI_VERSION_RE = re.compile(r'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
+
+MAX_TEXT_BYTES = 16 * 1024 * 1024
+MAX_DEB_BYTES = 2 * 1024 * 1024 * 1024
+MAX_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
+MAX_SELF_BYTES = 4 * 1024 * 1024
+MIN_FREE_BYTES = 1024 * 1024 * 1024
+
+# Only these parts of the .deb are used; everything else (and anything that
+# would land outside of them) is ignored while unpacking.
+EXTRACT_PREFIXES = (
+    "usr/lib/claude-desktop",
+    "usr/share/icons/hicolor",
+    f"usr/share/applications/{APP_ID}.desktop",
+)
+APP_SUBDIR = "usr/lib/claude-desktop"
+DATA_MEMBERS = frozenset({"data.tar", "data.tar.gz", "data.tar.xz", "data.tar.bz2", "data.tar.zst"})
+DESKTOP_EXEC_RESERVED = frozenset(" \t\n\"'\\><~|&;$*?#()`")
+
+COWORK_PACKAGES = ("qemu-system-x86-core", "edk2-ovmf", "virtiofsd")
+DEFAULT_CONFIG: dict[str, Any] = {"auto_update": False, "timer": True}
+EXIT_UPDATE_AVAILABLE = 100
+EXIT_TEMPFAIL = 75
+
+
+class UpdateError(Exception):
+    """A problem that should be reported to the user without a traceback."""
+
+    exit_code = 1
+
+
+class NetworkError(UpdateError):
+    """A download failed; usually transient."""
+
+    exit_code = EXIT_TEMPFAIL
+
+
+# ---------------------------------------------------------------------------
+# Paths, context, small helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Paths:
+    home: Path
+    data_home: Path
+    config_home: Path
+    state_home: Path
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> Paths:
+        env = os.environ if env is None else env
+        home = Path(env.get("HOME") or Path.home())
+
+        def xdg(name: str, default: str) -> Path:
+            value = env.get(name, "")
+            return Path(value) if value.startswith("/") else home / default
+
+        return cls(
+            home=home,
+            data_home=xdg("XDG_DATA_HOME", ".local/share"),
+            config_home=xdg("XDG_CONFIG_HOME", ".config"),
+            state_home=xdg("XDG_STATE_HOME", ".local/state"),
+        )
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.home / ".local" / "bin"
+
+    @property
+    def cli(self) -> Path:
+        return self.bin_dir / NAME
+
+    @property
+    def launcher(self) -> Path:
+        return self.bin_dir / "claude-desktop"
+
+    @property
+    def app_root(self) -> Path:
+        return self.data_home / "claude-desktop-fedora"
+
+    @property
+    def versions_dir(self) -> Path:
+        return self.app_root / "versions"
+
+    @property
+    def current(self) -> Path:
+        return self.app_root / "current"
+
+    @property
+    def shim_dir(self) -> Path:
+        return self.app_root / "shims"
+
+    @property
+    def manifest(self) -> Path:
+        return self.app_root / "manifest.json"
+
+    @property
+    def applications_dir(self) -> Path:
+        return self.data_home / "applications"
+
+    @property
+    def desktop_file(self) -> Path:
+        return self.applications_dir / f"{APP_ID}.desktop"
+
+    @property
+    def icons_dir(self) -> Path:
+        return self.data_home / "icons" / "hicolor"
+
+    @property
+    def mime_dir(self) -> Path:
+        return self.data_home / "mime"
+
+    @property
+    def search_ini(self) -> Path:
+        return self.data_home / "gnome-shell" / "search-providers" / f"{APP_ID}.search-provider.ini"
+
+    @property
+    def search_service(self) -> Path:
+        return self.data_home / "dbus-1" / "services" / f"{APP_ID}.SearchProvider.service"
+
+    @property
+    def config_dir(self) -> Path:
+        return self.config_home / NAME
+
+    @property
+    def config_file(self) -> Path:
+        return self.config_dir / "config.json"
+
+    @property
+    def unit_dir(self) -> Path:
+        return self.config_home / "systemd" / "user"
+
+    @property
+    def state_dir(self) -> Path:
+        return self.state_home / NAME
+
+
+@dataclass(frozen=True)
+class Upstream:
+    repo_url: str = APT_BASE_URL
+    key_url: str = KEY_URL
+    key_fingerprint: str = KEY_FINGERPRINT
+    # Tests only: the production CLI never sets this.
+    allow_insecure: bool = False
+
+
+@dataclass
+class Ctx:
+    paths: Paths
+    upstream: Upstream
+    out: IO[str]
+    err: IO[str]
+
+    def log(self, message: str) -> None:
+        print(f"==> {message}", file=self.out)
+
+    def say(self, message: str = "") -> None:
+        print(message, file=self.out)
+
+    def warn(self, message: str) -> None:
+        print(f"warning: {message}", file=self.err)
+
+
+def run_command(
+    args: Sequence[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = 120,
+) -> subprocess.CompletedProcess[str]:
+    """Run an external tool. A missing tool is reported as exit status 127."""
+    try:
+        return subprocess.run(
+            list(args),
+            check=False,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(list(args), 127, "", f"{args[0]}: not found")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(list(args), 124, "", f"{args[0]}: timed out")
+
+
+def have(tool: str) -> bool:
+    return shutil.which(tool) is not None
+
+
+def write_file_atomic(path: Path, data: str | bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = data.encode() if isinstance(data, str) else data
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def swap_symlink(link: Path, target: str) -> None:
+    tmp = link.with_name(f".{link.name}.new")
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
+
+
+def human_size(size: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GiB"
+
+
+@contextlib.contextmanager
+def locked(paths: Paths) -> Iterator[None]:
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    with open(paths.state_dir / "lock", "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise UpdateError(f"another {NAME} is already running") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def confirm(ctx: Ctx, question: str, assume_yes: bool) -> bool:
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        raise UpdateError(f"{question} (not a terminal: pass -y to accept)")
+    print(f"{question} [y/N] ", end="", file=ctx.out, flush=True)
+    return sys.stdin.readline().strip().lower() in {"y", "yes"}
+
+
+def is_atomic() -> bool:
+    return Path("/run/ostree-booted").exists()
+
+
+def deb_arch() -> str:
+    machine = platform.machine()
+    if machine == "x86_64":
+        return "amd64"
+    if machine in {"aarch64", "arm64"}:
+        return "arm64"
+    raise UpdateError(f"unsupported CPU architecture: {machine}")
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+
+def _https_only_redirects(allow_insecure: bool) -> urllib.request.HTTPRedirectHandler:
+    class Handler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+            if not allow_insecure and urllib.parse.urlsplit(newurl).scheme != "https":
+                raise urllib.error.URLError(f"refusing redirect to a non-HTTPS URL: {newurl}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return Handler()
+
+
+def http_get(
+    url: str,
+    dest: Path,
+    *,
+    max_bytes: int,
+    allow_insecure: bool = False,
+    expected_size: int | None = None,
+    timeout: float = 30,
+) -> str:
+    """Download url to dest and return its SHA-256. HTTPS only, size capped."""
+    scheme = urllib.parse.urlsplit(url).scheme
+    if scheme != "https" and not (allow_insecure and scheme == "http"):
+        raise UpdateError(f"refusing to download over {scheme or 'an unknown scheme'}: {url}")
+    opener = urllib.request.build_opener(_https_only_redirects(allow_insecure))
+    request = urllib.request.Request(url, headers={"User-Agent": f"{NAME}/{VERSION}"})
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with opener.open(request, timeout=timeout) as resp, open(dest, "wb") as fh:
+            length = resp.headers.get("Content-Length", "")
+            if length.isdigit() and int(length) > max_bytes:
+                raise UpdateError(f"{url} is larger than the allowed {human_size(max_bytes)}")
+            while chunk := resp.read(1 << 20):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise UpdateError(f"{url} is larger than the allowed {human_size(max_bytes)}")
+                digest.update(chunk)
+                fh.write(chunk)
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise NetworkError(f"download failed: {url}: {exc}") from exc
+    if expected_size is not None and total != expected_size:
+        raise UpdateError(f"{url}: expected {expected_size} bytes, got {total}")
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Debian versions and the signed repository
+# ---------------------------------------------------------------------------
+
+
+def _dpkg_order(ch: str) -> int:
+    if ch == "~":
+        return -1
+    if ch == "" or ch.isdigit():
+        return 0
+    if ch.isalpha():
+        return ord(ch)
+    return ord(ch) + 256
+
+
+def _compare_fragment(a: str, b: str) -> int:
+    i = j = 0
+    while i < len(a) or j < len(b):
+        while (i < len(a) and not a[i].isdigit()) or (j < len(b) and not b[j].isdigit()):
+            ac = _dpkg_order(a[i] if i < len(a) else "")
+            bc = _dpkg_order(b[j] if j < len(b) else "")
+            if ac != bc:
+                return -1 if ac < bc else 1
+            i += 1
+            j += 1
+        while i < len(a) and a[i] == "0":
+            i += 1
+        while j < len(b) and b[j] == "0":
+            j += 1
+        first_diff = 0
+        while i < len(a) and a[i].isdigit() and j < len(b) and b[j].isdigit():
+            if not first_diff:
+                first_diff = ord(a[i]) - ord(b[j])
+            i += 1
+            j += 1
+        if i < len(a) and a[i].isdigit():
+            return 1
+        if j < len(b) and b[j].isdigit():
+            return -1
+        if first_diff:
+            return -1 if first_diff < 0 else 1
+    return 0
+
+
+def _split_version(version: str) -> tuple[int, str, str]:
+    epoch = 0
+    if ":" in version:
+        head, _, rest = version.partition(":")
+        if head.isdigit():
+            epoch, version = int(head), rest
+    upstream, _, revision = version.rpartition("-") if "-" in version else (version, "", "")
+    return epoch, upstream, revision
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Compare two Debian version strings: -1, 0 or 1."""
+    ea, ua, ra = _split_version(a)
+    eb, ub, rb = _split_version(b)
+    if ea != eb:
+        return -1 if ea < eb else 1
+    return _compare_fragment(ua, ub) or _compare_fragment(ra, rb)
+
+
+@dataclass(frozen=True)
+class DebPackage:
+    version: str
+    filename: str
+    sha256: str
+    size: int
+
+
+def parse_release(text: str) -> tuple[datetime, dict[str, tuple[str, int]]]:
+    """Return the Valid-Until date and the SHA256 section of a Release file."""
+    valid_until = ""
+    hashes: dict[str, tuple[str, int]] = {}
+    in_sha256 = False
+    for line in text.splitlines():
+        if line.startswith("Valid-Until:"):
+            valid_until = line.partition(":")[2].strip()
+        if not line.startswith(" "):
+            in_sha256 = line.startswith("SHA256:")
+            continue
+        if in_sha256:
+            parts = line.split()
+            if len(parts) == 3 and parts[1].isdigit():
+                hashes[parts[2]] = (parts[0].lower(), int(parts[1]))
+    if not valid_until:
+        raise UpdateError("Anthropic's index has no Valid-Until date")
+    try:
+        expires = parsedate_to_datetime(valid_until)
+    except (TypeError, ValueError) as exc:
+        raise UpdateError(f"unreadable Valid-Until date: {valid_until!r}") from exc
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return expires, hashes
+
+
+def parse_packages(text: str) -> list[dict[str, str]]:
+    stanzas: list[dict[str, str]] = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            if line[:1] in {" ", "\t"} or ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            fields[key.strip()] = value.strip()
+        if fields:
+            stanzas.append(fields)
+    return stanzas
+
+
+def select_latest(stanzas: Sequence[dict[str, str]], arch: str) -> DebPackage:
+    best: DebPackage | None = None
+    for fields in stanzas:
+        if fields.get("Package") != PACKAGE_NAME or fields.get("Architecture", arch) != arch:
+            continue
+        version = fields.get("Version", "")
+        filename = fields.get("Filename", "")
+        sha256 = fields.get("SHA256", "").lower()
+        size = fields.get("Size", "")
+        if not (
+            VERSION_RE.match(version)
+            and FILENAME_RE.match(filename)
+            and ".." not in filename
+            and SHA256_RE.match(sha256)
+            and size.isdigit()
+        ):
+            raise UpdateError(
+                f"the package index has a malformed entry for {PACKAGE_NAME} {version}"
+            )
+        candidate = DebPackage(version, filename, sha256, int(size))
+        if best is None or compare_versions(candidate.version, best.version) > 0:
+            best = candidate
+    if best is None:
+        raise UpdateError(f"{PACKAGE_NAME} ({arch}) is not in Anthropic's package index")
+    if best.size > MAX_DEB_BYTES:
+        raise UpdateError(f"the package is larger than the allowed {human_size(MAX_DEB_BYTES)}")
+    return best
+
+
+def verify_inrelease(gnupg: Path, inrelease: Path, output: Path, fingerprint: str) -> None:
+    """Check that the pinned key itself signed InRelease; write the signed text."""
+    proc = run_command(
+        [
+            "gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--status-fd", "1",
+            "--output", str(output), "--yes", "--decrypt", str(inrelease),
+        ]
+    )  # fmt: skip
+    if proc.returncode == 127:
+        raise UpdateError(
+            "gpg is required to verify Anthropic's signature (sudo dnf install gnupg2)"
+        )
+    if proc.returncode != 0:
+        raise UpdateError("the InRelease signature check failed")
+    good: set[str] = set()
+    pinned: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] != "[GNUPG:]":
+            continue
+        if parts[1] == "GOODSIG":
+            good.add(parts[2].upper())
+        elif parts[1] == "VALIDSIG" and parts[-1].upper() == fingerprint:
+            pinned.add(parts[2].upper()[-16:])
+    if not pinned & good:
+        raise UpdateError(
+            f"InRelease is not signed by Anthropic's key ({fingerprint}), "
+            "or that key is expired or revoked"
+        )
+
+
+def resolve_latest(upstream: Upstream, arch: str, work: Path) -> DebPackage:
+    """Verify Anthropic's signed index and return the newest package in it."""
+    key = work / "key.asc"
+    http_get(
+        upstream.key_url, key, max_bytes=MAX_TEXT_BYTES, allow_insecure=upstream.allow_insecure
+    )
+    gnupg = work / "gnupg"
+    gnupg.mkdir(mode=0o700)
+    try:
+        imp = run_command(
+            ["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--import", str(key)]
+        )
+        if imp.returncode == 127:
+            raise UpdateError(
+                "gpg is required to verify Anthropic's signature (sudo dnf install gnupg2)"
+            )
+        listing = run_command(
+            [
+                "gpg",
+                "--homedir",
+                str(gnupg),
+                "--batch",
+                "--with-colons",
+                "--fingerprint",
+                "--list-keys",
+            ]
+        )
+        if not re.search(rf"^fpr:+{upstream.key_fingerprint}:", listing.stdout, re.MULTILINE):
+            raise UpdateError("the signing key does not have the expected fingerprint")
+
+        inrelease = work / "InRelease"
+        http_get(
+            f"{upstream.repo_url}/dists/stable/InRelease",
+            inrelease,
+            max_bytes=MAX_TEXT_BYTES,
+            allow_insecure=upstream.allow_insecure,
+        )
+        release = work / "Release"
+        verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint)
+    finally:
+        run_command(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], timeout=15)
+
+    expires, hashes = parse_release(release.read_text(encoding="utf-8", errors="replace"))
+    # An expired index may be an old signed copy replayed to hold back updates.
+    if expires < datetime.now(timezone.utc):
+        raise UpdateError(
+            f"Anthropic's index expired on {expires:%Y-%m-%d} (stale mirror or replay)"
+        )
+
+    rel = f"main/binary-{arch}/Packages"
+    if rel not in hashes:
+        raise UpdateError(f"{rel} is not listed in the signed index")
+    packages = work / "Packages"
+    got = http_get(
+        f"{upstream.repo_url}/dists/stable/{rel}",
+        packages,
+        max_bytes=MAX_TEXT_BYTES,
+        allow_insecure=upstream.allow_insecure,
+    )
+    if got != hashes[rel][0]:
+        raise UpdateError("Packages index checksum mismatch")
+    stanzas = parse_packages(packages.read_text(encoding="utf-8", errors="replace"))
+    return select_latest(stanzas, arch)
+
+
+def fetch_latest(ctx: Ctx) -> DebPackage:
+    with tempfile.TemporaryDirectory(prefix="claude-update-") as tmp:
+        return resolve_latest(ctx.upstream, deb_arch(), Path(tmp))
+
+
+# ---------------------------------------------------------------------------
+# Unpacking a .deb without dpkg
+# ---------------------------------------------------------------------------
+
+
+def extract_ar_data_member(deb: Path, dest_dir: Path) -> Path:
+    with deb.open("rb") as fh:
+        if fh.read(8) != b"!<arch>\n":
+            raise UpdateError("the download is not a Debian package")
+        while header := fh.read(60):
+            if len(header) != 60 or header[58:60] != b"`\n":
+                raise UpdateError("corrupt Debian package header")
+            name = header[:16].decode("ascii", "replace").strip().rstrip("/")
+            try:
+                size = int(header[48:58].decode("ascii").strip())
+            except ValueError as exc:
+                raise UpdateError("corrupt Debian package header") from exc
+            if name in DATA_MEMBERS:
+                if size > MAX_DEB_BYTES:
+                    raise UpdateError("the data archive is unreasonably large")
+                out = dest_dir / name
+                remaining = size
+                with out.open("wb") as dst:
+                    while remaining:
+                        chunk = fh.read(min(remaining, 1 << 20))
+                        if not chunk:
+                            raise UpdateError("truncated Debian package")
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+                return out
+            fh.seek(size + (size & 1), os.SEEK_CUR)
+    raise UpdateError("the Debian package has no data archive")
+
+
+def _plain_tar(archive: Path, work: Path) -> Path:
+    if archive.suffix != ".zst":
+        return archive
+    out = work / "data.tar"
+    try:
+        from compression import zstd  # type: ignore[import-not-found]  # Python 3.14+
+
+        with zstd.open(archive) as src, out.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        return out
+    except ImportError:
+        pass
+    with out.open("wb") as dst:
+        try:
+            proc = subprocess.run(["zstd", "-d", "-q", "-c", str(archive)], stdout=dst, check=False)
+        except FileNotFoundError as exc:
+            raise UpdateError(
+                "zstd is required to unpack this package (sudo dnf install zstd)"
+            ) from exc
+    if proc.returncode != 0:
+        raise UpdateError("could not decompress the data archive")
+    return out
+
+
+def _clean_member_name(raw: str) -> str:
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            raise UpdateError(f"unsafe path in the package: {raw!r}")
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _wanted(name: str) -> bool:
+    return any(name == p or name.startswith(p + "/") for p in EXTRACT_PREFIXES)
+
+
+def extract_data_archive(ctx: Ctx, archive: Path, dest: Path, work: Path) -> None:
+    """Unpack the parts of the data archive that we use into dest."""
+    tar_path = _plain_tar(archive, work)
+    dest_real = dest.resolve()
+    total = 0
+    with tarfile.open(tar_path, mode="r|*") as tf:
+        for member in tf:
+            name = _clean_member_name(member.name)
+            if not name or not _wanted(name):
+                continue
+            target = dest / name
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not (member.isfile() or member.issym()):
+                ctx.warn(f"skipped {name}: unsupported entry type")
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if dest_real not in (target.parent.resolve(), *target.parent.resolve().parents):
+                raise UpdateError(f"unsafe path in the package: {member.name!r}")
+            if target.is_symlink() or target.exists():
+                if target.is_dir() and not target.is_symlink():
+                    raise UpdateError(f"conflicting entries in the package: {name}")
+                target.unlink()
+            if member.issym():
+                link = member.linkname
+                resolved = os.path.normpath(os.path.join(os.path.dirname(name), link))
+                if link.startswith("/") or resolved.startswith("..") or not _wanted(resolved):
+                    ctx.warn(f"skipped symlink {name} -> {link}: it points outside the app")
+                    continue
+                os.symlink(link, target)
+                continue
+            total += member.size
+            if total > MAX_EXTRACT_BYTES:
+                raise UpdateError("the package unpacks to an unreasonable size")
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            # setuid/setgid/sticky bits are dropped on purpose.
+            mode = 0o755 if member.mode & 0o111 else 0o644
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+            with os.fdopen(fd, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(target, mode)
+
+
+def validate_layout(root: Path) -> None:
+    app = root / APP_SUBDIR / "claude-desktop"
+    if not app.is_file() or not os.access(app, os.X_OK):
+        raise UpdateError(
+            f"the package has no executable {APP_SUBDIR}/claude-desktop (layout changed?)"
+        )
+    if not (root / "usr/share/applications" / f"{APP_ID}.desktop").is_file():
+        raise UpdateError(f"the package has no {APP_ID}.desktop (layout changed?)")
+
+
+def stage_package(ctx: Ctx, pkg: DebPackage, stage: Path) -> Path:
+    """Download, verify and unpack pkg into stage; return the unpacked root."""
+    deb = stage / "package.deb"
+    ctx.log(f"downloading {PACKAGE_NAME} {pkg.version} ({human_size(pkg.size)})")
+    got = http_get(
+        f"{ctx.upstream.repo_url}/{pkg.filename}",
+        deb,
+        max_bytes=MAX_DEB_BYTES,
+        allow_insecure=ctx.upstream.allow_insecure,
+        expected_size=pkg.size,
+        timeout=60,
+    )
+    if got != pkg.sha256:
+        raise UpdateError("package checksum mismatch")
+    ctx.log("unpacking")
+    root = stage / "root"
+    root.mkdir()
+    data = extract_ar_data_member(deb, stage)
+    deb.unlink()
+    extract_data_archive(ctx, data, root, stage)
+    data.unlink()
+    validate_layout(root)
+    return root
+
+
+# ---------------------------------------------------------------------------
+# Install state
+# ---------------------------------------------------------------------------
+
+
+def read_manifest(paths: Paths) -> dict[str, Any] | None:
+    try:
+        data = json.loads(paths.manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def installed_version(paths: Paths) -> str | None:
+    manifest = read_manifest(paths)
+    if manifest and isinstance(manifest.get("version"), str) and paths.current.is_dir():
+        return manifest["version"]
+    return None
+
+
+def running_pids(paths: Paths) -> list[int]:
+    root = str(paths.app_root) + os.sep
+    pids: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            exe = os.readlink(f"/proc/{entry}/exe")
+        except OSError:
+            continue
+        if exe.startswith(root):
+            pids.append(int(entry))
+    return sorted(pids)
+
+
+def load_config(paths: Paths) -> dict[str, Any]:
+    config = dict(DEFAULT_CONFIG)
+    try:
+        data = json.loads(paths.config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return config
+    if isinstance(data, dict):
+        for key, default in DEFAULT_CONFIG.items():
+            if isinstance(data.get(key), type(default)):
+                config[key] = data[key]
+    return config
+
+
+def save_config(paths: Paths, config: dict[str, Any]) -> None:
+    write_file_atomic(paths.config_file, json.dumps(config, indent=2) + "\n", 0o600)
+
+
+def version_dirname(version: str) -> str:
+    return version.replace(":", "_")
+
+
+def desktop_quote(arg: str) -> str:
+    """Quote one argument for a desktop entry Exec= line."""
+    if arg and not any(c in DESKTOP_EXEC_RESERVED for c in arg):
+        return arg
+    escaped = "".join("\\" + c if c in '"`$\\' else c for c in arg)
+    return '"' + escaped.replace("\\", "\\\\") + '"'
+
+
+def rewrite_desktop(text: str, launcher: Path) -> str:
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("Exec="):
+            match = re.match(r'("(?:[^"\\]|\\.)*"|\S+)(.*)', line[5:])
+            tail = match.group(2) if match else ""
+            line = f"Exec={desktop_quote(str(launcher))}{tail}"
+        elif line.startswith("TryExec="):
+            line = f"TryExec={launcher}"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+LAUNCHER_TEMPLATE = """\
+#!/bin/sh
+# Written by @NAME@; rewritten on every install. Do not edit.
+app=@APP@
+shim=@SHIM@
+# Electron ignores the desktop portal's colour scheme and only reads the GTK
+# theme name, so its "System" theme stays light. Pick a dark GTK theme when
+# the desktop is dark. Set CLAUDE_UPDATE_NO_DARK_FIX=1 to skip this.
+if [ -z "${GTK_THEME:-}" ] && [ -z "${CLAUDE_UPDATE_NO_DARK_FIX:-}" ] \\
+    && gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | grep -q dark; then
+    export GTK_THEME=Adwaita:dark
+fi
+# Links Claude opens go through our xdg-open, so a browser it starts does not
+# inherit Claude's CHROME_DESKTOP and pose as Claude.
+export PATH="$shim:$PATH"
+# On GNOME the app asks for a global shortcut on every start and GNOME shows
+# a prompt each time, so skip that request there.
+case "${XDG_CURRENT_DESKTOP:-}" in
+    *GNOME*) set -- --disable-features=GlobalShortcutsPortal "$@" ;;
+esac
+exec "$app" "$@"
+"""
+
+SHIM_TEMPLATE = """\
+#!/bin/sh
+# Written by @NAME@. Opens links from Claude without Claude's CHROME_DESKTOP.
+shim=@SHIM@
+unset CHROME_DESKTOP
+PATH=${PATH#"$shim:"}
+exec xdg-open "$@"
+"""
+
+
+def _render(template: str, paths: Paths) -> str:
+    return (
+        template.replace("@NAME@", NAME)
+        .replace("@APP@", shlex.quote(str(paths.current / "claude-desktop")))
+        .replace("@SHIM@", shlex.quote(str(paths.shim_dir)))
+    )
+
+
+def install_launchers(paths: Paths) -> list[Path]:
+    write_file_atomic(paths.shim_dir / "xdg-open", _render(SHIM_TEMPLATE, paths), 0o755)
+    write_file_atomic(paths.launcher, _render(LAUNCHER_TEMPLATE, paths), 0o755)
+    return [paths.launcher]
+
+
+def install_integration(ctx: Ctx, root: Path, version_dir: Path) -> list[Path]:
+    """Install icons, the desktop entry and friends. Returns the files written."""
+    paths = ctx.paths
+    files: list[Path] = []
+
+    icons = root / "usr/share/icons/hicolor"
+    if icons.is_dir():
+        for src in sorted(icons.rglob("*")):
+            if src.is_symlink() or not src.is_file() or src.suffix not in {".png", ".svg"}:
+                continue
+            dest = paths.icons_dir / src.relative_to(icons)
+            write_file_atomic(dest, src.read_bytes())
+            files.append(dest)
+
+    desktop_src = root / "usr/share/applications" / f"{APP_ID}.desktop"
+    write_file_atomic(
+        paths.desktop_file,
+        rewrite_desktop(desktop_src.read_text(encoding="utf-8"), paths.launcher),
+    )
+    files.append(paths.desktop_file)
+
+    mime = version_dir / "resources/linux-mime" / f"{APP_ID}.xml"
+    if mime.is_file():
+        dest = paths.mime_dir / "packages" / mime.name
+        write_file_atomic(dest, mime.read_bytes())
+        files.append(dest)
+
+    provider = version_dir / "resources/gnome-search-provider"
+    ini = provider / f"{APP_ID}.search-provider.ini"
+    service = provider / f"{APP_ID}.SearchProvider.service"
+    if ini.is_file() and service.is_file():
+        write_file_atomic(paths.search_ini, ini.read_bytes())
+        text = service.read_text(encoding="utf-8").replace(
+            "/usr/lib/claude-desktop", str(paths.current)
+        )
+        write_file_atomic(paths.search_service, text)
+        files += [paths.search_ini, paths.search_service]
+
+    files += install_launchers(paths)
+    return files
+
+
+def refresh_desktop_caches(paths: Paths) -> None:
+    run_command(["update-desktop-database", str(paths.applications_dir)], timeout=30)
+    run_command(["update-mime-database", str(paths.mime_dir)], timeout=30)
+    run_command(["gtk-update-icon-cache", "-f", "-t", str(paths.icons_dir)], timeout=30)
+
+
+def install_self(paths: Paths) -> None:
+    me = Path(__file__).resolve()
+    if paths.cli.exists() and me == paths.cli.resolve():
+        return
+    write_file_atomic(paths.cli, me.read_bytes(), 0o755)
+
+
+def prune_versions(paths: Paths, keep: set[str]) -> None:
+    if not paths.versions_dir.is_dir():
+        return
+    for child in paths.versions_dir.iterdir():
+        if child.name not in keep:
+            shutil.rmtree(child, ignore_errors=True)
+
+
+def check_free_space(path: Path) -> None:
+    probe = path
+    while not probe.exists():
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free
+    if free < MIN_FREE_BYTES:
+        raise UpdateError(
+            f"not enough free space in {probe}: {human_size(free)} free, need {human_size(MIN_FREE_BYTES)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# systemd timer and notifications
+# ---------------------------------------------------------------------------
+
+
+def systemd_quote(arg: str) -> str:
+    arg = arg.replace("%", "%%").replace("$", "$$")
+    if not re.search(r'[\s"\\\']', arg):
+        return arg
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def have_user_systemd() -> bool:
+    return run_command(["systemctl", "--user", "show-environment"], timeout=15).returncode == 0
+
+
+def timer_enable(ctx: Ctx) -> bool:
+    paths = ctx.paths
+    if not have_user_systemd():
+        ctx.warn("no systemd user session: background update checks are not enabled")
+        return False
+    service = (
+        "[Unit]\n"
+        "Description=Check for Claude Desktop updates\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart={systemd_quote(str(paths.cli))} background-check\n"
+        f"SuccessExitStatus={EXIT_TEMPFAIL}\n"
+        "Nice=10\n"
+    )
+    timer = (
+        "[Unit]\n"
+        "Description=Check for Claude Desktop updates daily\n\n"
+        "[Timer]\n"
+        "OnCalendar=daily\n"
+        "RandomizedDelaySec=1h\n"
+        "Persistent=true\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    write_file_atomic(paths.unit_dir / f"{NAME}.service", service)
+    write_file_atomic(paths.unit_dir / f"{NAME}.timer", timer)
+    run_command(["systemctl", "--user", "daemon-reload"], timeout=30)
+    proc = run_command(["systemctl", "--user", "enable", "--now", f"{NAME}.timer"], timeout=30)
+    if proc.returncode != 0:
+        ctx.warn(f"could not enable {NAME}.timer: {proc.stderr.strip()}")
+        return False
+    return True
+
+
+def timer_disable(ctx: Ctx) -> None:
+    run_command(["systemctl", "--user", "disable", "--now", f"{NAME}.timer"], timeout=30)
+    for suffix in ("service", "timer"):
+        with contextlib.suppress(FileNotFoundError):
+            (ctx.paths.unit_dir / f"{NAME}.{suffix}").unlink()
+    run_command(["systemctl", "--user", "daemon-reload"], timeout=30)
+
+
+def timer_active() -> bool:
+    return (
+        run_command(
+            ["systemctl", "--user", "is-active", "--quiet", f"{NAME}.timer"], timeout=15
+        ).returncode
+        == 0
+    )
+
+
+def notify(summary: str, body: str = "") -> None:
+    run_command(["notify-send", "-a", "Claude", "-i", "claude-desktop", summary, body], timeout=15)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_install(
+    ctx: Ctx,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    no_timer: bool = False,
+    update_only: bool = False,
+) -> int:
+    paths = ctx.paths
+    if os.geteuid() == 0:
+        raise UpdateError("run this as your normal user, not as root")
+    with locked(paths):
+        current = installed_version(paths)
+        if update_only and current is None:
+            raise UpdateError(f"Claude Desktop is not installed; run: {NAME} install")
+        ctx.log("checking Anthropic's signed repository")
+        pkg = fetch_latest(ctx)
+
+        if current == pkg.version and not force:
+            ctx.log(f"already up to date ({current})")
+            return 0
+        if current and not force and compare_versions(pkg.version, current) < 0:
+            raise UpdateError(
+                f"the index offers {pkg.version}, which is older than the installed {current}; "
+                "use --force to downgrade"
+            )
+        if dry_run:
+            ctx.log(f"would install Claude Desktop {pkg.version} (installed: {current or 'none'})")
+            return 0
+
+        paths.app_root.mkdir(parents=True, exist_ok=True)
+        check_free_space(paths.app_root)
+        for stale in paths.app_root.glob(".staging-*"):
+            shutil.rmtree(stale, ignore_errors=True)
+        stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths.app_root))
+        try:
+            root = stage_package(ctx, pkg, stage)
+            files = activate(ctx, root, pkg.version)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+        previous = read_manifest(paths) or {}
+        write_manifest(paths, pkg.version, files, previous_dir=previous.get("current_dir"))
+        keep = {version_dirname(pkg.version)}
+        if isinstance(previous.get("current_dir"), str):
+            keep.add(previous["current_dir"])
+        prune_versions(paths, keep)
+        refresh_desktop_caches(paths)
+        install_self(paths)
+
+        ctx.log(f"installed Claude Desktop {pkg.version}")
+        if current is None and not no_timer and load_config(paths)["timer"] and timer_enable(ctx):
+            ctx.log(f"background update checks are on ({NAME} timer status)")
+        if running_pids(paths):
+            ctx.say("Claude is running: restart it to use the new version.")
+        if str(paths.bin_dir) not in os.environ.get("PATH", "").split(":"):
+            ctx.say(f'Add {paths.bin_dir} to your PATH:  export PATH="$HOME/.local/bin:$PATH"')
+    return 0
+
+
+def activate(ctx: Ctx, root: Path, version: str) -> list[Path]:
+    """Move the unpacked app into place and switch the `current` link to it."""
+    paths = ctx.paths
+    paths.versions_dir.mkdir(parents=True, exist_ok=True)
+    dirname = version_dirname(version)
+    target = paths.versions_dir / dirname
+    backup = None
+    if target.exists():
+        backup = paths.versions_dir / f".old-{os.getpid()}"
+        os.rename(target, backup)
+    os.rename(root / APP_SUBDIR, target)
+    try:
+        files = install_integration(ctx, root, target)
+        swap_symlink(paths.current, f"versions/{dirname}")
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        if backup is not None:
+            os.rename(backup, target)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+    return files
+
+
+def write_manifest(paths: Paths, version: str, files: list[Path], previous_dir: str | None) -> None:
+    data = {
+        "version": version,
+        "current_dir": version_dirname(version),
+        "previous_dir": previous_dir,
+        "installed_by": f"{NAME} {VERSION}",
+        "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "files": sorted(str(f) for f in files),
+    }
+    write_file_atomic(paths.manifest, json.dumps(data, indent=2) + "\n")
+
+
+def cmd_check(ctx: Ctx) -> int:
+    pkg = fetch_latest(ctx)
+    current = installed_version(ctx.paths)
+    ctx.say(f"installed: {current or 'not installed'}")
+    ctx.say(f"latest:    {pkg.version}")
+    if current and compare_versions(pkg.version, current) > 0:
+        ctx.say(f"An update is available: run {NAME} update")
+        return EXIT_UPDATE_AVAILABLE
+    return 0
+
+
+def cmd_status(ctx: Ctx) -> int:
+    paths = ctx.paths
+    current = installed_version(paths)
+    ctx.say(f"{NAME} {VERSION}")
+    ctx.say(f"Claude Desktop: {current or 'not installed'}")
+    if current:
+        ctx.say(f"  app:      {paths.current.resolve()}")
+        ctx.say(f"  launcher: {paths.launcher}")
+        pids = running_pids(paths)
+        ctx.say(f"  running:  {', '.join(map(str, pids)) if pids else 'no'}")
+    config = load_config(paths)
+    mode = "install automatically" if config["auto_update"] else "notify only"
+    ctx.say(f"Background checks: {'on' if timer_active() else 'off'} ({mode})")
+    return 0
+
+
+def cmd_timer(ctx: Ctx, action: str) -> int:
+    if action == "enable":
+        if not timer_enable(ctx):
+            return 1
+        cfg = load_config(ctx.paths)
+        cfg["timer"] = True
+        save_config(ctx.paths, cfg)
+        ctx.log("background update checks enabled")
+    elif action == "disable":
+        timer_disable(ctx)
+        cfg = load_config(ctx.paths)
+        cfg["timer"] = False
+        save_config(ctx.paths, cfg)
+        ctx.log("background update checks disabled")
+    else:
+        ctx.say("timer: active" if timer_active() else "timer: inactive")
+    return 0
+
+
+def cmd_config(ctx: Ctx, auto_update: str | None) -> int:
+    cfg = load_config(ctx.paths)
+    if auto_update is not None:
+        cfg["auto_update"] = auto_update == "on"
+        save_config(ctx.paths, cfg)
+    ctx.say(f"auto-update: {'on' if cfg['auto_update'] else 'off'}")
+    ctx.say(f"timer:       {'on' if cfg['timer'] else 'off'}")
+    return 0
+
+
+def cmd_background_check(ctx: Ctx) -> int:
+    paths = ctx.paths
+    current = installed_version(paths)
+    if current is None:
+        return 0
+    pkg = fetch_latest(ctx)
+    if compare_versions(pkg.version, current) <= 0:
+        return 0
+    if load_config(paths)["auto_update"]:
+        rc = cmd_install(ctx, update_only=True)
+        if rc == 0:
+            notify(
+                f"Claude Desktop updated to {pkg.version}",
+                "Restart Claude to use it." if running_pids(paths) else "",
+            )
+        return rc
+    marker = paths.state_dir / "notified"
+    with contextlib.suppress(OSError):
+        if marker.read_text(encoding="utf-8").strip() == pkg.version:
+            return 0
+    notify(f"Claude Desktop {pkg.version} is available", f"Run: {NAME} update")
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    write_file_atomic(marker, pkg.version + "\n")
+    return 0
+
+
+def cmd_uninstall(ctx: Ctx, *, remove_self: bool, dry_run: bool, assume_yes: bool) -> int:
+    paths = ctx.paths
+    manifest = read_manifest(paths)
+    if manifest is None and not paths.app_root.exists():
+        ctx.log("Claude Desktop is not installed")
+        return 0
+    if running_pids(paths):
+        raise UpdateError(
+            "Claude Desktop is running; quit it first (tray icon > Quit), then re-run"
+        )
+    files = [Path(f) for f in (manifest or {}).get("files", []) if isinstance(f, str)]
+    # Only ever remove things inside the user's home.
+    files = [f for f in files if f.is_absolute() and paths.home in f.parents]
+    if dry_run:
+        ctx.log(
+            f"would remove {paths.app_root}, {len(files)} integration files and the update timer"
+        )
+        return 0
+    if not confirm(ctx, "Remove Claude Desktop?", assume_yes):
+        ctx.log("cancelled")
+        return 1
+    timer_disable(ctx)
+    for f in files:
+        with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+            f.unlink()
+    shutil.rmtree(paths.app_root, ignore_errors=True)
+    shutil.rmtree(paths.state_dir, ignore_errors=True)
+    shutil.rmtree(paths.config_dir, ignore_errors=True)
+    if remove_self:
+        with contextlib.suppress(FileNotFoundError):
+            paths.cli.unlink()
+    refresh_desktop_caches(paths)
+    ctx.log("removed Claude Desktop")
+    ctx.say(f"Your sign-in and chats in {paths.config_home / 'Claude'} were kept.")
+    return 0
+
+
+def cmd_self_update(ctx: Ctx) -> int:
+    repo = os.environ.get("CLAUDE_UPDATE_RELEASE_REPO", DEFAULT_REPO)
+    if not RELEASE_REPO_RE.match(repo) or any(p in {".", ".."} for p in repo.split("/")):
+        raise UpdateError(f"invalid CLAUDE_UPDATE_RELEASE_REPO {repo!r}; expected owner/repo")
+    base = (
+        os.environ.get("CLAUDE_UPDATE_RELEASE_BASE_URL")
+        or f"https://github.com/{repo}/releases/latest/download"
+    )
+    base = base.rstrip("/")
+    allow = ctx.upstream.allow_insecure
+    with tempfile.TemporaryDirectory(prefix="claude-update-") as tmp:
+        new, sums = Path(tmp) / NAME, Path(tmp) / "SHA256SUMS"
+        ctx.log(f"downloading the latest {NAME} release")
+        got = http_get(f"{base}/{NAME}", new, max_bytes=MAX_SELF_BYTES, allow_insecure=allow)
+        http_get(f"{base}/SHA256SUMS", sums, max_bytes=64 * 1024, allow_insecure=allow)
+        want = ""
+        for line in sums.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if (
+                len(parts) == 2
+                and parts[1].lstrip("*") == NAME
+                and SHA256_RE.match(parts[0].lower())
+            ):
+                want = parts[0].lower()
+                break
+        if not want or got != want:
+            raise UpdateError(f"{NAME} checksum mismatch")
+        source = new.read_text(encoding="utf-8")
+        try:
+            compile(source, NAME, "exec")
+        except SyntaxError as exc:
+            raise UpdateError(f"the downloaded {NAME} does not parse") from exc
+        match = CLI_VERSION_RE.search(source)
+        if same_content(ctx.paths.cli, source):
+            ctx.log(f"{NAME} is already the latest release")
+            return 0
+        write_file_atomic(ctx.paths.cli, source, 0o755)
+        ctx.log(f"updated {ctx.paths.cli} to {match.group(1) if match else 'the latest release'}")
+    return 0
+
+
+def same_content(path: Path, source: str) -> bool:
+    try:
+        return path.read_text(encoding="utf-8") == source
+    except OSError:
+        return False
+
+
+def cmd_verify_upstream(ctx: Ctx, *, download: bool) -> int:
+    """Verify the signed index; with --download also check the package layout."""
+    pkg = fetch_latest(ctx)
+    ctx.say(f"signed index ok: {PACKAGE_NAME} {pkg.version} ({human_size(pkg.size)})")
+    if download:
+        ctx.paths.app_root.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=ctx.paths.app_root))
+        try:
+            root = stage_package(ctx, pkg, stage)
+            ctx.say("package layout ok")
+            for label, rel in (
+                ("icons", "usr/share/icons/hicolor"),
+                ("mime type", f"{APP_SUBDIR}/resources/linux-mime/{APP_ID}.xml"),
+                ("GNOME search provider", f"{APP_SUBDIR}/resources/gnome-search-provider"),
+            ):
+                ctx.say(f"  {label}: {'present' if (root / rel).exists() else 'absent'}")
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Cowork and doctor
+# ---------------------------------------------------------------------------
+
+
+def cowork_steps() -> list[tuple[str, list[str]]]:
+    user = os.environ.get("USER", "$USER")
+    return [
+        (
+            "install QEMU, UEFI firmware and virtiofsd",
+            ["sudo", "dnf", "install", "-y", *COWORK_PACKAGES],
+        ),
+        (
+            "load vhost_vsock at boot",
+            ["sudo", "sh", "-c", "echo vhost_vsock > /etc/modules-load.d/vhost_vsock.conf"],
+        ),
+        ("load vhost_vsock now", ["sudo", "modprobe", "vhost_vsock"]),
+        (f"add {user} to the kvm group", ["sudo", "usermod", "-aG", "kvm", user]),
+    ]
+
+
+def cmd_cowork(ctx: Ctx, *, dry_run: bool, assume_yes: bool) -> int:
+    if platform.machine() != "x86_64":
+        raise UpdateError("Cowork setup is only implemented for x86_64")
+    if not Path("/dev/kvm").exists():
+        raise UpdateError("/dev/kvm is missing: enable SVM or VT-x virtualization in your BIOS")
+    steps = cowork_steps()
+    if is_atomic():
+        ctx.say(
+            "This is a Fedora Atomic system: packages have to be layered, which needs a reboot."
+        )
+        ctx.say("Run these commands yourself:")
+        ctx.say(f"  rpm-ostree install {' '.join(COWORK_PACKAGES)}")
+        for _, cmd in steps[1:]:
+            ctx.say("  " + shlex.join(cmd))
+        ctx.say("Then reboot and log out and in again.")
+        return 0
+    if dry_run:
+        for label, cmd in steps:
+            ctx.say(f"{label}: {shlex.join(cmd)}")
+        return 0
+    if not confirm(ctx, "Set up Cowork prerequisites (uses sudo)?", assume_yes):
+        return 1
+    for label, cmd in steps:
+        ctx.log(label)
+        if subprocess.run(cmd, check=False).returncode != 0:
+            raise UpdateError(f"step failed: {shlex.join(cmd)}")
+    ctx.log("Cowork prerequisites are ready: log out and in, then restart Claude Desktop")
+    return 0
+
+
+def cmd_doctor(ctx: Ctx) -> int:
+    paths = ctx.paths
+    problems = 0
+
+    def probe(ok: bool, good: str, problem: str, fix: str) -> None:
+        nonlocal problems
+        if ok:
+            ctx.say(f"  ok    {good}")
+        else:
+            problems += 1
+            ctx.say(f"  warn  {problem}")
+            ctx.say(f"        fix: {fix}")
+
+    gnome = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "")
+    ctx.say("Claude Desktop")
+    probe(
+        installed_version(paths) is not None,
+        f"installed: {installed_version(paths)}",
+        "not installed",
+        f"{NAME} install",
+    )
+    launcher_ok = (
+        paths.launcher.is_file() and NAME in paths.launcher.read_text(errors="replace")
+        if paths.launcher.exists()
+        else False
+    )
+    probe(launcher_ok, "launcher", "launcher missing or not ours", f"{NAME} install --force")
+    probe(
+        str(paths.bin_dir) in os.environ.get("PATH", "").split(":"),
+        "~/.local/bin is on PATH",
+        "~/.local/bin is not on PATH",
+        'export PATH="$HOME/.local/bin:$PATH"',
+    )
+    probe(
+        have("gpg"), "gpg", "gpg is missing (needed to verify updates)", "sudo dnf install gnupg2"
+    )
+    probe(
+        timer_active(),
+        "background update checks",
+        "background update checks are off",
+        f"{NAME} timer enable",
+    )
+
+    ctx.say("Desktop")
+    probe(
+        run_command(
+            ["busctl", "--user", "status", "org.freedesktop.secrets"], timeout=15
+        ).returncode
+        == 0,
+        "keyring (sign-in is saved)",
+        "no keyring: you will have to sign in on every launch",
+        "install and unlock gnome-keyring or KWallet",
+    )
+    if gnome:
+        listing = run_command(["gnome-extensions", "list", "--enabled"], timeout=15).stdout
+        probe(
+            "appindicator" in listing,
+            "tray icon (AppIndicator extension on)",
+            "GNOME hides tray icons",
+            "sudo dnf install gnome-shell-extension-appindicator, log out and in, then gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com",
+        )
+
+    ctx.say("Cowork")
+    probe(
+        Path("/dev/kvm").exists(),
+        "/dev/kvm",
+        "/dev/kvm is missing",
+        "enable SVM or VT-x in your BIOS",
+    )
+    probe(
+        "kvm"
+        in subprocess.run(
+            ["id", "-nG"], capture_output=True, text=True, check=False
+        ).stdout.split(),
+        "in the kvm group",
+        "not in the kvm group",
+        f"{NAME} cowork, then log out and in",
+    )
+    probe(
+        Path("/dev/vhost-vsock").exists(),
+        "/dev/vhost-vsock",
+        "vhost_vsock is not loaded",
+        f"{NAME} cowork",
+    )
+    probe(have("qemu-system-x86_64"), "QEMU", "QEMU is missing", f"{NAME} cowork")
+    probe(
+        Path("/usr/share/OVMF/OVMF_CODE.fd").exists()
+        or Path("/usr/share/edk2/ovmf/OVMF_CODE.fd").exists(),
+        "UEFI firmware",
+        "UEFI firmware (edk2-ovmf) is missing",
+        f"{NAME} cowork",
+    )
+    probe(
+        have("virtiofsd") or Path("/usr/libexec/virtiofsd").exists(),
+        "virtiofsd",
+        "virtiofsd is missing",
+        f"{NAME} cowork",
+    )
+
+    ctx.say("All good." if not problems else "Fix the warnings above, then restart Claude.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=NAME,
+        description="Install and update Anthropic's official Claude Desktop on Fedora (user-local, no sudo).",
+    )
+    parser.add_argument("--version", action="version", version=f"{NAME} {VERSION}")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    p = sub.add_parser("install", help="Install Claude Desktop")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="reinstall even if up to date (also allows a downgrade)",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="verify and report without changing anything"
+    )
+    p.add_argument(
+        "--no-timer", action="store_true", help="do not enable the systemd user update timer"
+    )
+    p.add_argument("-y", "--yes", action="store_true", help="accept prompts (compatibility)")
+
+    p = sub.add_parser("update", help="Update an installed Claude Desktop")
+    p.add_argument("--force", action="store_true", help="reinstall even if up to date")
+    p.add_argument(
+        "--dry-run", action="store_true", help="verify and report without changing anything"
+    )
+
+    sub.add_parser(
+        "check", help=f"Check for updates (exit status {EXIT_UPDATE_AVAILABLE} if one is available)"
+    )
+    sub.add_parser("status", help="Show the installed version, paths and running processes")
+    sub.add_parser("doctor", help="Check the setup and print fixes")
+    sub.add_parser("self-update", help=f"Update {NAME} from GitHub Releases")
+
+    p = sub.add_parser("uninstall", help="Remove Claude Desktop (keeps your chats)")
+    p.add_argument(
+        "--self", "--purge", dest="remove_self", action="store_true", help=f"also remove {NAME}"
+    )
+    p.add_argument("--dry-run", action="store_true", help="preview without changing anything")
+    p.add_argument("-y", "--yes", action="store_true", help="accept prompts")
+
+    p = sub.add_parser("timer", help="Manage the background update timer")
+    p.add_argument("action", choices=["enable", "disable", "status"], nargs="?", default="status")
+
+    p = sub.add_parser("config", help="View or change configuration")
+    p.add_argument(
+        "--auto-update",
+        choices=["on", "off"],
+        help="install updates automatically instead of notifying",
+    )
+
+    p = sub.add_parser("cowork", help="Set up the prerequisites for Cowork (uses sudo)")
+    p.add_argument("--dry-run", action="store_true", help="print the commands without running them")
+    p.add_argument("-y", "--yes", action="store_true", help="accept prompts")
+
+    p = sub.add_parser("verify-upstream", help="Verify Anthropic's signed index (used by CI)")
+    p.add_argument(
+        "--download", action="store_true", help="also download the package and check its layout"
+    )
+
+    sub.add_parser("background-check")  # used by the systemd service
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    paths: Paths | None = None,
+    upstream: Upstream | None = None,
+    out: IO[str] | None = None,
+    err: IO[str] | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 2
+    ctx = Ctx(
+        paths or Paths.from_env(), upstream or Upstream(), out or sys.stdout, err or sys.stderr
+    )
+    try:
+        match args.command:
+            case "install":
+                return cmd_install(
+                    ctx, force=args.force, dry_run=args.dry_run, no_timer=args.no_timer
+                )
+            case "update":
+                return cmd_install(ctx, force=args.force, dry_run=args.dry_run, update_only=True)
+            case "check":
+                return cmd_check(ctx)
+            case "status":
+                return cmd_status(ctx)
+            case "doctor":
+                return cmd_doctor(ctx)
+            case "self-update":
+                return cmd_self_update(ctx)
+            case "uninstall":
+                return cmd_uninstall(
+                    ctx, remove_self=args.remove_self, dry_run=args.dry_run, assume_yes=args.yes
+                )
+            case "timer":
+                return cmd_timer(ctx, args.action)
+            case "config":
+                return cmd_config(ctx, args.auto_update)
+            case "cowork":
+                return cmd_cowork(ctx, dry_run=args.dry_run, assume_yes=args.yes)
+            case "verify-upstream":
+                return cmd_verify_upstream(ctx, download=args.download)
+            case "background-check":
+                return cmd_background_check(ctx)
+    except UpdateError as exc:
+        print(f"error: {exc}", file=ctx.err)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        return 130
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,68 @@
+name: Upstream Smoke Test
+
+on:
+  schedule:
+    # Mondays at 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      index_only:
+        description: 'Only verify the signed index, do not download the package'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: upstream-smoke-test-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  smoke-test:
+    name: Anthropic repository still matches what claude-update expects
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Verify the signed index and the package layout
+        id: smoke
+        env:
+          INDEX_ONLY: ${{ inputs.index_only }}
+        run: |
+          set -o pipefail
+          export HOME="${RUNNER_TEMP}/home"
+          mkdir -p "$HOME"
+          args=()
+          if [[ "${INDEX_ONLY}" != "true" ]]; then
+            args+=(--download)
+          fi
+          python -u claude-update verify-upstream "${args[@]}" 2>&1 | tee "${RUNNER_TEMP}/smoke-output.txt"
+
+      - name: Publish step summary
+        if: always()
+        env:
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          {
+            echo "## Upstream Smoke Test"
+            echo ""
+            echo "- **Outcome:** \`${SMOKE_OUTCOME}\`"
+            echo ""
+            if [[ -s "${RUNNER_TEMP}/smoke-output.txt" ]]; then
+              echo '~~~~text'
+              cat "${RUNNER_TEMP}/smoke-output.txt"
+              echo '~~~~'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

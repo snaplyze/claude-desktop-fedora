@@ -1,0 +1,9 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+extend-include = ["claude-update"]
+extend-exclude = [".git", "__pycache__", ".venv", "dist", "build"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["E501", "E731"]

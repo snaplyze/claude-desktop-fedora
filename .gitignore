@@ -1,0 +1,15 @@
+# Downloaded packages
+*.deb
+*.tar.xz
+*.tar.gz
+.vscode/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
