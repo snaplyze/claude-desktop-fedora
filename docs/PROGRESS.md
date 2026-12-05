@@ -48,17 +48,21 @@ Last updated: 2026-12-05
 - **Phase 4D — `check --json` and `status --json`** (`b65f89c`):
   - Added `--json` flag to `check` (preserving exit code `100` on update available) and `status`; documented in `README.md` and `CHANGELOG.md`.
   - Verified with unit tests and live runs against real Anthropic in isolated temp `HOME`.
-- **Phase 4E — `README.ru.md`**:
+- **Phase 4E — `README.ru.md`** (`fd70c54`):
   - Created `README.ru.md` mirroring `README.md` and added cross-links between both READMEs.
+- **Phase 4F — Release `0.1.0` dry-run preparation (no publish)**:
+  - Finalized `CHANGELOG.md` for `0.1.0`.
+  - Ran local dry-run of `.github/workflows/release.yml` (tag format, `VERSION` vs `CHANGELOG.md`, asset staging into `dist/`, `sha256sum -c --strict SHA256SUMS`, staged `install.sh --dry-run` against real Anthropic in temp `HOME`, cleaned `dist/`).
+  - Re-verified full 121-test suite on Python `3.10.22` (via `uv`) and full `make check` on system Python `3.15.2`.
+  - Confirmed no tags created, no `git push`, no GitHub release published.
 
 ## In progress
 
-- **Phase 4F — Release `0.1.0` dry-run preparation (NO publishing)**:
-  - Finalize `CHANGELOG.md`, run local dry-run of `.github/workflows/release.yml` staging/verification logic, clean `dist/`, and verify final `make check`.
+- None.
 
 ## Next
 
-- Owner review & explicit instruction if/when ready to `git push` / tag `v0.1.0`.
+- Ready for owner review, optional re-install on this machine (`./install.sh`), and explicit instruction whenever ready to `git push` / tag `v0.1.0`.
 
 ## Open questions / Rulings
 
