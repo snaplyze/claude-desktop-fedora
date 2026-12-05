@@ -10,6 +10,7 @@ import contextlib
 import fcntl
 import gzip
 import hashlib
+import html
 import http.client
 import io
 import json
@@ -22,6 +23,7 @@ import secrets
 import shlex
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -236,7 +238,6 @@ class Ctx:
 def run_command(
     args: Sequence[str],
     *,
-    env: dict[str, str] | None = None,
     timeout: float | None = 120,
 ) -> subprocess.CompletedProcess[str]:
     """Run an external tool. A missing tool is reported as exit status 127."""
@@ -246,7 +247,6 @@ def run_command(
             check=False,
             text=True,
             capture_output=True,
-            env=env,
             timeout=timeout,
         )
     except FileNotFoundError:
@@ -274,17 +274,40 @@ def write_file_atomic(path: Path, data: str | bytes, mode: int = 0o644) -> None:
         raise
 
 
+def _write_if_changed(path: Path, data: str | bytes, mode: int = 0o644) -> bool:
+    """Write path atomically only if missing, non-regular, or bytes/mode differ."""
+    payload = data.encode() if isinstance(data, str) else data
+    try:
+        st = os.lstat(path)
+        if (
+            stat.S_ISREG(st.st_mode)
+            and stat.S_IMODE(st.st_mode) == mode
+            and st.st_size == len(payload)
+            and path.read_bytes() == payload
+        ):
+            return False
+    except OSError:
+        pass
+    write_file_atomic(path, payload, mode)
+    return True
+
+
 def swap_symlink(link: Path, target: str) -> None:
     tmp = link.with_name(f".{link.name}.new")
     with contextlib.suppress(FileNotFoundError):
         tmp.unlink()
     os.symlink(target, tmp)
-    os.replace(tmp, link)
+    try:
+        os.replace(tmp, link)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def human_size(size: float) -> str:
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if size < 1024 or unit == "GiB":
+    for unit in ("B", "KiB", "MiB"):
+        if size < 1024:
             return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} GiB"
@@ -878,13 +901,18 @@ def select_latest(stanzas: Sequence[dict[str, str]], arch: str) -> DebPackage:
     return best
 
 
-def _check_gpg_signature(
-    proc: subprocess.CompletedProcess[str], fingerprint: str, label: str
-) -> None:
+def _run_gpg(gnupg: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    proc = run_command(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", *args])
     if proc.returncode == 127:
         raise UpdateError(
             "gpg is required to verify Anthropic's signature (sudo dnf install gnupg2)"
         )
+    return proc
+
+
+def _check_gpg_signature(
+    proc: subprocess.CompletedProcess[str], fingerprint: str, label: str
+) -> None:
     if proc.returncode != 0:
         raise UpdateError(f"the {label} signature check failed")
     good: set[str] = set()
@@ -906,12 +934,9 @@ def _check_gpg_signature(
 
 def verify_inrelease(gnupg: Path, inrelease: Path, output: Path, fingerprint: str) -> None:
     """Check that the pinned key itself signed InRelease; write the signed text."""
-    proc = run_command(
-        [
-            "gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--status-fd", "1",
-            "--output", str(output), "--yes", "--decrypt", str(inrelease),
-        ]
-    )  # fmt: skip
+    proc = _run_gpg(
+        gnupg, "--status-fd", "1", "--output", str(output), "--yes", "--decrypt", str(inrelease)
+    )
     _check_gpg_signature(proc, fingerprint, "InRelease")
 
 
@@ -919,12 +944,7 @@ def verify_release_detached(
     gnupg: Path, signature: Path, release: Path, fingerprint: str
 ) -> None:
     """Check that the pinned key itself signed Release via detached Release.gpg."""
-    proc = run_command(
-        [
-            "gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--status-fd", "1",
-            "--verify", "--", str(signature), str(release),
-        ]
-    )  # fmt: skip
+    proc = _run_gpg(gnupg, "--status-fd", "1", "--verify", "--", str(signature), str(release))
     _check_gpg_signature(proc, fingerprint, "Release.gpg")
 
 
@@ -954,24 +974,8 @@ def resolve_latest(
         gnupg = work / "gnupg"
         gnupg.mkdir(mode=0o700)
         try:
-            imp = run_command(
-                ["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--import", str(key)]
-            )
-            if imp.returncode == 127:
-                raise UpdateError(
-                    "gpg is required to verify Anthropic's signature (sudo dnf install gnupg2)"
-                )
-            listing = run_command(
-                [
-                    "gpg",
-                    "--homedir",
-                    str(gnupg),
-                    "--batch",
-                    "--with-colons",
-                    "--fingerprint",
-                    "--list-keys",
-                ]
-            )
+            _run_gpg(gnupg, "--import", str(key))
+            listing = _run_gpg(gnupg, "--with-colons", "--fingerprint", "--list-keys")
             if not re.search(rf"^fpr:+{upstream.key_fingerprint}:", listing.stdout, re.MULTILINE):
                 raise UpdateError("the signing key does not have the expected fingerprint")
 
@@ -1461,12 +1465,15 @@ def read_manifest(paths: Paths) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def installed_version(paths: Paths) -> str | None:
-    manifest = read_manifest(paths)
+def _manifest_version(paths: Paths, manifest: dict[str, Any] | None) -> str | None:
     version = manifest.get("version") if manifest else None
     if isinstance(version, str) and VERSION_RE.match(version) and paths.current.is_dir():
         return version
     return None
+
+
+def installed_version(paths: Paths) -> str | None:
+    return _manifest_version(paths, read_manifest(paths))
 
 
 def _running_entries(paths: Paths) -> list[tuple[int, str]]:
@@ -1593,24 +1600,120 @@ def version_dirname(version: str) -> str:
     return version.replace(":", "_")
 
 
+def _check_desktop_path(arg: str) -> None:
+    if "\n" in arg or "\r" in arg or "\x00" in arg:
+        raise UpdateError(f"unsupported control character in desktop entry path: {arg!r}")
+
+
 def desktop_quote(arg: str) -> str:
     """Quote one argument for a desktop entry Exec= line."""
+    _check_desktop_path(arg)
+    arg = arg.replace("%", "%%")
     if arg and not any(c in DESKTOP_EXEC_RESERVED for c in arg):
         return arg
     escaped = "".join("\\" + c if c in '"`$\\' else c for c in arg)
-    return '"' + escaped.replace("\\", "\\\\") + '"'
+    return '"' + escaped.replace("\\", "\\\\").replace("\t", "\\t") + '"'
+
+
+def _desktop_string_escape(arg: str) -> str:
+    _check_desktop_path(arg)
+    return arg.replace("\\", "\\\\").replace("\t", "\\t")
+
+
+_DESKTOP_EXEC_KEY_RE = re.compile(r"^[ \t]*Exec[ \t]*=(.*)$")
+_DESKTOP_TRYEXEC_KEY_RE = re.compile(r"^[ \t]*TryExec[ \t]*=")
+
+
+def _desktop_exec_tail(rhs: str) -> str:
+    """Return everything after the first Exec= argument, preserving leading whitespace."""
+    s = rhs.lstrip(" \t")
+    i = 0
+    in_quote = False
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+        else:
+            if ch in " \t":
+                return s[i:]
+            if ch == '"':
+                in_quote = True
+        i += 1
+    return ""
 
 
 def rewrite_desktop(text: str, launcher: Path) -> str:
+    launcher_str = str(launcher)
+    exec_val = desktop_quote(launcher_str)
+    try_exec_val = _desktop_string_escape(launcher_str)
     lines = []
     for line in text.splitlines():
-        if line.startswith("Exec="):
-            match = re.match(r'("(?:[^"\\]|\\.)*"|\S+)(.*)', line[5:])
-            tail = match.group(2) if match else ""
-            line = f"Exec={desktop_quote(str(launcher))}{tail}"
-        elif line.startswith("TryExec="):
-            line = f"TryExec={launcher}"
+        exec_match = _DESKTOP_EXEC_KEY_RE.match(line)
+        if exec_match:
+            line = f"Exec={exec_val}{_desktop_exec_tail(exec_match.group(1))}"
+        elif _DESKTOP_TRYEXEC_KEY_RE.match(line):
+            line = f"TryExec={try_exec_val}"
         lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def rewrite_dbus_service(text: str, current: Path) -> str:
+    """Validate and rewrite a D-Bus .service file for the search provider."""
+    current_str = str(current)
+    if "\n" in current_str or "\r" in current_str or "\x00" in current_str:
+        raise UpdateError(f"unsupported control character in install path: {current_str!r}")
+    if "\x00" in text:
+        raise UpdateError("search provider service contains NUL byte")
+    expected_name = f"{APP_ID}.SearchProvider"
+    in_section = False
+    names: list[str] = []
+    exec_count = 0
+    lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            lines.append(line)
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if stripped != "[D-BUS Service]" or in_section:
+                raise UpdateError(f"unexpected section in search provider service: {stripped!r}")
+            in_section = True
+            lines.append("[D-BUS Service]")
+            continue
+        if not in_section:
+            raise UpdateError("search provider service has content outside [D-BUS Service]")
+        name_match = re.match(r"^[ \t]*Name[ \t]*=[ \t]*(.*)$", line)
+        if name_match:
+            names.append(name_match.group(1).strip())
+            lines.append(f"Name={expected_name}")
+            continue
+        exec_match = re.match(r"^[ \t]*Exec[ \t]*=[ \t]*(.*)$", line)
+        if exec_match:
+            exec_count += 1
+            if exec_count > 1:
+                raise UpdateError("search provider service has multiple Exec= lines")
+            rhs = exec_match.group(1).strip()
+            try:
+                argv = shlex.split(rhs)
+            except ValueError as exc:
+                raise UpdateError(f"invalid Exec= in search provider service: {exc}") from exc
+            if not argv:
+                raise UpdateError("empty Exec= in search provider service")
+            rewritten = [arg.replace("/usr/lib/claude-desktop", current_str) for arg in argv]
+            lines.append(f"Exec={shlex.join(rewritten)}")
+            continue
+        raise UpdateError(f"unsupported directive in search provider service: {stripped!r}")
+    if not in_section or names != [expected_name]:
+        raise UpdateError(
+            f"search provider service has unexpected Name= (expected {expected_name})"
+        )
+    if exec_count != 1:
+        raise UpdateError("search provider service has no Exec= line")
     return "\n".join(lines) + "\n"
 
 
@@ -1622,13 +1725,16 @@ shim=@SHIM@
 # Electron ignores the desktop portal's colour scheme and only reads the GTK
 # theme name, so its "System" theme stays light. Pick a dark GTK theme when
 # the desktop is dark. Set CLAUDE_UPDATE_NO_DARK_FIX=1 to skip this.
-if [ -z "${GTK_THEME:-}" ] && [ -z "${CLAUDE_UPDATE_NO_DARK_FIX:-}" ] \\
-    && gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | grep -q dark; then
-    export GTK_THEME=Adwaita:dark
+if [ -z "${GTK_THEME:-}" ] && [ -z "${CLAUDE_UPDATE_NO_DARK_FIX:-}" ]; then
+    if scheme=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null); then
+        case "$scheme" in
+            *dark*) export GTK_THEME=Adwaita:dark ;;
+        esac
+    fi
 fi
 # Links Claude opens go through our xdg-open, so a browser it starts does not
 # inherit Claude's CHROME_DESKTOP and pose as Claude.
-export PATH="$shim:$PATH"
+export PATH="$shim${PATH:+:$PATH}"
 # On GNOME the app asks for a global shortcut on every start and GNOME shows
 # a prompt each time, so skip that request there.
 case "${XDG_CURRENT_DESKTOP:-}" in
@@ -1642,28 +1748,67 @@ SHIM_TEMPLATE = """\
 # Written by @NAME@. Opens links from Claude without Claude's CHROME_DESKTOP.
 shim=@SHIM@
 unset CHROME_DESKTOP
-PATH=${PATH#"$shim:"}
+shim_norm=$shim
+while [ "${shim_norm%/}" != "$shim_norm" ]; do
+    shim_norm=${shim_norm%/}
+done
+new_path=
+rest=${PATH:+${PATH}:}
+while [ -n "$rest" ]; do
+    dir=${rest%%:*}
+    rest=${rest#*:}
+    dir_norm=$dir
+    while [ "${dir_norm%/}" != "$dir_norm" ]; do
+        dir_norm=${dir_norm%/}
+    done
+    if [ -n "$dir" ] && [ "$dir_norm" != "$shim_norm" ]; then
+        new_path=${new_path:+$new_path:}$dir
+    fi
+done
+if [ -z "$new_path" ]; then
+    printf '%s\\n' "xdg-open: not found" >&2
+    exit 127
+fi
+PATH=$new_path
+export PATH
 exec xdg-open "$@"
 """
 
 
 def _render(template: str, paths: Paths) -> str:
-    return (
-        template.replace("@NAME@", NAME)
-        .replace("@APP@", shlex.quote(str(paths.current / "claude-desktop")))
-        .replace("@SHIM@", shlex.quote(str(paths.shim_dir)))
-    )
+    values = {
+        "@NAME@": NAME,
+        "@APP@": shlex.quote(str(paths.current / "claude-desktop")),
+        "@SHIM@": shlex.quote(str(paths.shim_dir)),
+    }
+    return re.sub(r"@(?:NAME|APP|SHIM)@", lambda m: values[m.group(0)], template)
 
 
 def install_launchers(paths: Paths) -> list[Path]:
-    write_file_atomic(paths.shim_dir / "xdg-open", _render(SHIM_TEMPLATE, paths), 0o755)
-    write_file_atomic(paths.launcher, _render(LAUNCHER_TEMPLATE, paths), 0o755)
+    _write_if_changed(paths.shim_dir / "xdg-open", _render(SHIM_TEMPLATE, paths), 0o755)
+    _write_if_changed(paths.launcher, _render(LAUNCHER_TEMPLATE, paths), 0o755)
     return [paths.launcher]
 
 
-def install_integration(ctx: Ctx, root: Path, version_dir: Path) -> list[Path]:
+def install_integration(
+    ctx: Ctx, root: Path, version_dir: Path, *, changed: set[str] | None = None
+) -> list[Path]:
     """Install icons, the desktop entry and friends. Returns the files written."""
     paths = ctx.paths
+    # Validate and prepare all rewritten text files before mutating anything in $HOME.
+    desktop_src = root / "usr/share/applications" / f"{APP_ID}.desktop"
+    desktop_text = rewrite_desktop(desktop_src.read_text(encoding="utf-8"), paths.launcher)
+
+    provider = version_dir / "resources/gnome-search-provider"
+    ini = provider / f"{APP_ID}.search-provider.ini"
+    service = provider / f"{APP_ID}.SearchProvider.service"
+    provider_payload: tuple[bytes, str] | None = None
+    if ini.is_file() and service.is_file():
+        provider_payload = (
+            ini.read_bytes(),
+            rewrite_dbus_service(service.read_text(encoding="utf-8"), paths.current),
+        )
+
     files: list[Path] = []
 
     icons = root / "usr/share/icons/hicolor"
@@ -1672,41 +1817,69 @@ def install_integration(ctx: Ctx, root: Path, version_dir: Path) -> list[Path]:
             if src.is_symlink() or not src.is_file() or src.suffix not in {".png", ".svg"}:
                 continue
             dest = paths.icons_dir / src.relative_to(icons)
-            write_file_atomic(dest, src.read_bytes())
+            if _write_if_changed(dest, src.read_bytes()) and changed is not None:
+                changed.add("icons")
             files.append(dest)
 
-    desktop_src = root / "usr/share/applications" / f"{APP_ID}.desktop"
-    write_file_atomic(
-        paths.desktop_file,
-        rewrite_desktop(desktop_src.read_text(encoding="utf-8"), paths.launcher),
-    )
+    if _write_if_changed(paths.desktop_file, desktop_text) and changed is not None:
+        changed.add("desktop")
     files.append(paths.desktop_file)
 
     mime = version_dir / "resources/linux-mime" / f"{APP_ID}.xml"
     if mime.is_file():
         dest = paths.mime_dir / "packages" / mime.name
-        write_file_atomic(dest, mime.read_bytes())
+        if _write_if_changed(dest, mime.read_bytes()) and changed is not None:
+            changed.add("mime")
         files.append(dest)
 
-    provider = version_dir / "resources/gnome-search-provider"
-    ini = provider / f"{APP_ID}.search-provider.ini"
-    service = provider / f"{APP_ID}.SearchProvider.service"
-    if ini.is_file() and service.is_file():
-        write_file_atomic(paths.search_ini, ini.read_bytes())
-        text = service.read_text(encoding="utf-8").replace(
-            "/usr/lib/claude-desktop", str(paths.current)
-        )
-        write_file_atomic(paths.search_service, text)
+    if provider_payload is not None:
+        ini_bytes, service_text = provider_payload
+        _write_if_changed(paths.search_ini, ini_bytes)
+        _write_if_changed(paths.search_service, service_text)
         files += [paths.search_ini, paths.search_service]
 
     files += install_launchers(paths)
     return files
 
 
-def refresh_desktop_caches(paths: Paths) -> None:
-    run_command(["update-desktop-database", str(paths.applications_dir)], timeout=30)
-    run_command(["update-mime-database", str(paths.mime_dir)], timeout=30)
-    run_command(["gtk-update-icon-cache", "-f", "-t", str(paths.icons_dir)], timeout=30)
+def _mark_cache_category(paths: Paths, file_path: Path, categories: set[str]) -> None:
+    for cat, root in (
+        ("icons", paths.icons_dir.resolve()),
+        ("desktop", paths.applications_dir.resolve()),
+        ("mime", paths.mime_dir.resolve()),
+    ):
+        if root in file_path.parents:
+            categories.add(cat)
+
+
+def refresh_desktop_caches(paths: Paths, *, categories: set[str] | None = None) -> None:
+    specs = (
+        (
+            "desktop",
+            paths.applications_dir,
+            "mimeinfo.cache",
+            ["update-desktop-database", str(paths.applications_dir)],
+        ),
+        (
+            "mime",
+            paths.mime_dir,
+            "mime.cache",
+            ["update-mime-database", str(paths.mime_dir)],
+        ),
+        (
+            "icons",
+            paths.icons_dir,
+            "icon-theme.cache",
+            ["gtk-update-icon-cache", "-f", "-t", str(paths.icons_dir)],
+        ),
+    )
+    for cat, base_dir, cache_name, cmd in specs:
+        if (
+            categories is None
+            or cat in categories
+            or (base_dir.is_dir() and not (base_dir / cache_name).exists())
+        ):
+            run_command(cmd, timeout=30)
 
 
 def install_self(paths: Paths) -> None:
@@ -1741,6 +1914,8 @@ def check_free_space(path: Path) -> None:
 
 
 def systemd_quote(arg: str) -> str:
+    if "\n" in arg or "\r" in arg or "\x00" in arg:
+        raise UpdateError(f"unsupported control character in systemd unit path: {arg!r}")
     arg = arg.replace("%", "%%").replace("$", "$$")
     if not re.search(r'[\s"\\\']', arg):
         return arg
@@ -1832,14 +2007,27 @@ def has_notification_daemon() -> bool:
     return probe.returncode == 0 and "(true,)" in probe.stdout
 
 
-def notify(summary: str, body: str = "") -> bool:
-    if not has_notification_daemon():
-        return False
+def _send_notify(summary: str, body: str = "") -> bool:
     proc = run_command(
-        ["notify-send", "-a", "Claude", "-i", "claude-desktop", "--", summary, body],
+        [
+            "notify-send",
+            "-a",
+            "Claude",
+            "-i",
+            "claude-desktop",
+            "--",
+            summary,
+            html.escape(body, quote=False),
+        ],
         timeout=15,
     )
     return proc.returncode == 0
+
+
+def notify(summary: str, body: str = "") -> bool:
+    if not has_notification_daemon():
+        return False
+    return _send_notify(summary, body)
 
 
 def notify_update(ctx: Ctx, version: str) -> bool:
@@ -1864,7 +2052,7 @@ def notify_update(ctx: Ctx, version: str) -> bool:
         run_command(["systemctl", "--user", "stop", f"{NOTIFY_UNIT}.service"], timeout=15)
         if run_command(cmd, timeout=15).returncode == 0:
             return True
-    return notify(f"Claude Desktop {version} is available", f"Run: {NAME} update")
+    return _send_notify(f"Claude Desktop {version} is available", f"Run: {NAME} update")
 
 
 # ---------------------------------------------------------------------------
@@ -1889,21 +2077,24 @@ def _install(
     guard = contextlib.nullcontext() if dry_run else locked(paths)
     with guard, contextlib.ExitStack() as stack:
         http = session if session is not None else stack.enter_context(HttpSession())
-        current = installed_version(paths)
+        previous_manifest = read_manifest(paths)
+        current = _manifest_version(paths, previous_manifest)
         if update_only and current is None:
             raise UpdateError(f"Claude Desktop is not installed; run: {NAME} install")
         if pkg is None:
             ctx.log("checking Anthropic's signed repository")
             pkg = fetch_latest(ctx, session=http)
 
-        if current == pkg.version and not force:
-            ctx.log(f"already up to date ({current})")
-            return None
-        if current and not force and compare_versions(pkg.version, current) < 0:
-            raise UpdateError(
-                f"the index offers {pkg.version}, which is older than the installed {current}; "
-                "use --force to downgrade"
-            )
+        if current and not force:
+            cmp = compare_versions(pkg.version, current)
+            if cmp == 0:
+                ctx.log(f"already up to date ({current})")
+                return None
+            if cmp < 0:
+                raise UpdateError(
+                    f"the index offers {pkg.version}, which is older than the installed {current}; "
+                    "use --force to downgrade"
+                )
         if dry_run:
             ctx.log(f"would install Claude Desktop {pkg.version} (installed: {current or 'none'})")
             return None
@@ -1912,12 +2103,12 @@ def _install(
         check_free_space(paths.app_root)
         for stale in paths.app_root.glob(".staging-*"):
             shutil.rmtree(stale, ignore_errors=True)
-        previous = read_manifest(paths) or {}
+        previous = previous_manifest or {}
         old_files = _manifest_home_files(paths, previous, ctx=ctx)
         stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths.app_root))
         try:
             root = stage_package(ctx, pkg, stage, session=http)
-            files, kept_backup = activate(ctx, root, pkg.version)
+            files, kept_backup, changed_categories = activate(ctx, root, pkg.version)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
@@ -1937,16 +2128,20 @@ def _install(
             if obsolete not in new_file_set:
                 with contextlib.suppress(FileNotFoundError, IsADirectoryError):
                     obsolete.unlink()
+                    _mark_cache_category(paths, obsolete, changed_categories)
         with contextlib.suppress(FileNotFoundError):
             (paths.state_dir / "notified").unlink()
 
-        keep = {new_dir} | running_version_dirs(paths)
+        running_dirs = running_version_dirs(paths)
+        keep = {new_dir} | running_dirs
         if previous_dir is not None:
             keep.add(previous_dir)
         if kept_backup is not None:
             keep.add(kept_backup)
         prune_versions(paths, keep)
-        refresh_desktop_caches(paths)
+        refresh_desktop_caches(
+            paths, categories=None if (current is None or force) else changed_categories
+        )
         install_self(paths)
 
         ctx.log(f"installed Claude Desktop {pkg.version}")
@@ -1955,7 +2150,7 @@ def _install(
                 _update_config(ctx, {"timer": False})
             elif load_config(paths, ctx=ctx)["timer"] and timer_enable(ctx):
                 ctx.log(f"background update checks are on ({NAME} timer status)")
-        if running_pids(paths):
+        if running_dirs:
             ctx.say("Claude is running: restart it to use the new version.")
         if str(paths.bin_dir) not in os.environ.get("PATH", "").split(":"):
             ctx.say(f'Add {paths.bin_dir} to your PATH:  export PATH="$HOME/.local/bin:$PATH"')
@@ -1974,7 +2169,7 @@ def cmd_install(
     return 0
 
 
-def activate(ctx: Ctx, root: Path, version: str) -> tuple[list[Path], str | None]:
+def activate(ctx: Ctx, root: Path, version: str) -> tuple[list[Path], str | None, set[str]]:
     """Move the unpacked app into place and switch the `current` link to it."""
     paths = ctx.paths
     paths.versions_dir.mkdir(parents=True, exist_ok=True)
@@ -1987,10 +2182,11 @@ def activate(ctx: Ctx, root: Path, version: str) -> tuple[list[Path], str | None
         backup = paths.versions_dir / f".old-{dirname}-{os.getpid()}-{secrets.token_hex(4)}"
         os.rename(target, backup)
     moved_new = False
+    changed: set[str] = set()
     try:
         os.rename(root / APP_SUBDIR, target)
         moved_new = True
-        files = install_integration(ctx, root, target)
+        files = install_integration(ctx, root, target, changed=changed)
         swap_symlink(paths.current, f"versions/{dirname}")
     except BaseException:
         if moved_new:
@@ -2004,7 +2200,7 @@ def activate(ctx: Ctx, root: Path, version: str) -> tuple[list[Path], str | None
             kept_backup = backup.name
         else:
             shutil.rmtree(backup, ignore_errors=True)
-    return files, kept_backup
+    return files, kept_backup, changed
 
 
 def write_manifest(paths: Paths, version: str, files: list[Path], previous_dir: str | None) -> None:
@@ -2361,7 +2557,11 @@ def cmd_cowork(ctx: Ctx, *, dry_run: bool, assume_yes: bool) -> int:
         return 1
     for label, cmd in steps:
         ctx.log(label)
-        if subprocess.run(cmd, check=False).returncode != 0:
+        try:
+            rc = subprocess.run(cmd, check=False).returncode
+        except FileNotFoundError as exc:
+            raise UpdateError(f"{cmd[0]} is required for Cowork setup but was not found") from exc
+        if rc != 0:
             raise UpdateError(f"step failed: {shlex.join(cmd)}")
     ctx.log("Cowork prerequisites are ready: log out and in, then restart Claude Desktop")
     return 0
@@ -2382,17 +2582,17 @@ def cmd_doctor(ctx: Ctx) -> int:
 
     gnome = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "")
     ctx.say("Claude Desktop")
+    current = installed_version(paths)
     probe(
-        installed_version(paths) is not None,
-        f"installed: {installed_version(paths)}",
+        current is not None,
+        f"installed: {current}",
         "not installed",
         f"{NAME} install",
     )
-    launcher_ok = (
-        paths.launcher.is_file() and NAME in paths.launcher.read_text(errors="replace")
-        if paths.launcher.exists()
-        else False
-    )
+    launcher_ok = False
+    if paths.launcher.is_file():
+        with contextlib.suppress(OSError):
+            launcher_ok = NAME in paths.launcher.read_text(encoding="utf-8", errors="replace")
     probe(launcher_ok, "launcher", "launcher missing or not ours", f"{NAME} install --force")
     probe(
         str(paths.bin_dir) in os.environ.get("PATH", "").split(":"),
@@ -2437,10 +2637,7 @@ def cmd_doctor(ctx: Ctx) -> int:
         "enable SVM or VT-x in your BIOS",
     )
     probe(
-        "kvm"
-        in subprocess.run(
-            ["id", "-nG"], capture_output=True, text=True, check=False
-        ).stdout.split(),
+        "kvm" in run_command(["id", "-nG"], timeout=15).stdout.split(),
         "in the kvm group",
         "not in the kvm group",
         f"{NAME} cowork, then log out and in",
@@ -2592,12 +2789,14 @@ def main(
                 return cmd_background_check(ctx)
             case "_notify-wait":
                 return cmd_notify_wait(ctx, args.version)
+            case _:
+                parser.print_help()
+                return 2
     except UpdateError as exc:
         print(f"error: {exc}", file=ctx.err)
         return exc.exit_code
     except KeyboardInterrupt:
         return 130
-    return 2
 
 
 if __name__ == "__main__":

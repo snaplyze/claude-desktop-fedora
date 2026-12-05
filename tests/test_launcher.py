@@ -68,6 +68,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_dark_gnome_gets_a_dark_gtk_theme(self) -> None:
         self.fake_tool("gsettings", "echo \"'prefer-dark'\"")
+        # The launcher must match gsettings output in POSIX sh without spawning grep.
+        self.fake_tool("grep", 'echo "unexpected grep invocation" >&2; exit 99')
         self.assertEqual(self.launch()["GTK_THEME"], "Adwaita:dark")
 
     def test_light_gnome_is_left_alone(self) -> None:
@@ -98,17 +100,53 @@ class LauncherTests(unittest.TestCase):
     def test_shim_dir_is_first_on_path(self) -> None:
         self.assertTrue(self.launch()["PATH"].startswith(str(self.paths.shim_dir) + ":"))
 
+    def test_empty_path_has_no_trailing_colon(self) -> None:
+        self.assertEqual(self.launch(PATH="")["PATH"], str(self.paths.shim_dir))
+
     def test_xdg_open_shim_drops_chrome_desktop_and_does_not_recurse(self) -> None:
-        self.fake_tool("xdg-open", 'echo "opened:$1 CD=${CHROME_DESKTOP:-}"')
-        env = {
-            "PATH": f"{self.paths.shim_dir}:{self.fakebin}:/usr/bin:/bin",
-            "CHROME_DESKTOP": "com.anthropic.Claude.desktop",
-        }
-        proc = subprocess.run(
+        self.fake_tool("xdg-open", 'echo "opened:$1 CD=${CHROME_DESKTOP:-} PATH=$PATH"')
+        glob_dir = self.tmp / "dir with * ? spaces"
+        glob_dir.mkdir()
+        shim = str(self.paths.shim_dir)
+        cases = [
+            ("first", f"{shim}:{self.fakebin}:/usr/bin:/bin"),
+            ("middle", f"/other:{shim}:{self.fakebin}:/usr/bin:/bin"),
+            ("duplicate", f"{shim}:{shim}:{self.fakebin}:/usr/bin:/bin"),
+            ("trailing_slash", f"{shim}/:{self.fakebin}:/usr/bin:/bin"),
+            ("double_trailing_slash", f"{shim}//:{self.fakebin}:/usr/bin:/bin"),
+            ("spaces_and_globs", f"{glob_dir}:{shim}:{self.fakebin}:/usr/bin:/bin"),
+        ]
+        for label, path_val in cases:
+            with self.subTest(case=label):
+                env = {
+                    "PATH": path_val,
+                    "CHROME_DESKTOP": "com.anthropic.Claude.desktop",
+                }
+                proc = subprocess.run(
+                    [str(self.paths.shim_dir / "xdg-open"), "https://example.invalid"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
+                out = proc.stdout.strip()
+                self.assertTrue(out.startswith("opened:https://example.invalid CD= PATH="), out)
+                out_path = out.partition("PATH=")[2]
+                self.assertTrue(all(p.rstrip("/") != shim for p in out_path.split(":")), out_path)
+                if label == "spaces_and_globs":
+                    self.assertIn(str(glob_dir), out_path.split(":"))
+
+        # PATH containing only the shim must fail cleanly (127) rather than looping.
+        only_shim = subprocess.run(
             [str(self.paths.shim_dir / "xdg-open"), "https://example.invalid"],
-            env=env, text=True, capture_output=True, check=True, timeout=10,
-        )  # fmt: skip
-        self.assertEqual(proc.stdout.strip(), "opened:https://example.invalid CD=")
+            env={"PATH": shim, "CHROME_DESKTOP": "com.anthropic.Claude.desktop"},
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(only_shim.returncode, 127)
 
     def test_paths_with_spaces(self) -> None:
         spaced = self.tmp / "my home"

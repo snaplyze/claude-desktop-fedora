@@ -213,6 +213,91 @@ class DesktopFileTests(unittest.TestCase):
             out,
         )
 
+    def test_desktop_quote_escapes_percent_and_rejects_control_chars(self) -> None:
+        self.assertEqual(cli.desktop_quote("/home/50%/claude"), "/home/50%%/claude")
+        self.assertEqual(cli.desktop_quote("/home/a b/50%/claude"), '"/home/a b/50%%/claude"')
+        for bad in ("/home/a\nb/claude", "/home/a\rb/claude", "/home/a\x00b/claude"):
+            with self.subTest(bad=bad), self.assertRaises(cli.UpdateError):
+                cli.desktop_quote(bad)
+
+    def test_rewrite_desktop_handles_spaced_equals_and_tryexec_escaping(self) -> None:
+        text = (
+            "[Desktop Entry]\n"
+            "Exec = claude-desktop %U\n"
+            "TryExec = claude-desktop\n"
+            "Name=Claude\n\n"
+            "[Desktop Action A]\n"
+            'Exec= "claude-desktop" --flag\n\n'
+            "[Desktop Action B]\n"
+            ' Exec="claude-desktop"--glued %U\n'
+            "\tTryExec=/bin/evil\n"
+        )
+        launcher = Path(r"/home/a\b/50%/claude-desktop")
+        out = cli.rewrite_desktop(text, launcher)
+        self.assertIn('Exec="/home/a\\\\\\\\b/50%%/claude-desktop" %U\n', out)
+        self.assertIn('Exec="/home/a\\\\\\\\b/50%%/claude-desktop" --flag\n', out)
+        self.assertNotIn("--glued", out)
+        self.assertNotIn("/bin/evil", out)
+        self.assertEqual(out.count(r"TryExec=/home/a\\b/50%/claude-desktop" + "\n"), 2)
+
+        with self.assertRaises(cli.UpdateError):
+            cli.rewrite_desktop(text, Path("/home/bad\nline/claude-desktop"))
+
+    def test_rewrite_dbus_service_validates_name_and_quotes_spaces(self) -> None:
+        import shlex
+
+        service = (
+            "[D-BUS Service]\n"
+            "Name=com.anthropic.Claude.SearchProvider\n"
+            "Exec=/usr/bin/gjs -m /usr/lib/claude-desktop/resources/gnome-search-provider/searchProvider.js\n"
+        )
+        current = Path("/home/my user/.local/share/claude-desktop-fedora/current")
+        out = cli.rewrite_dbus_service(service, current)
+        self.assertIn("Name=com.anthropic.Claude.SearchProvider\n", out)
+        exec_line = next(line for line in out.splitlines() if line.startswith("Exec="))
+        self.assertEqual(
+            shlex.split(exec_line.removeprefix("Exec=")),
+            [
+                "/usr/bin/gjs",
+                "-m",
+                f"{current}/resources/gnome-search-provider/searchProvider.js",
+            ],
+        )
+
+        bad_services = [
+            "[D-BUS Service]\nExec=/usr/lib/claude-desktop/search-provider\n",
+            "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/usr/lib/claude-desktop/search-provider\n",
+            "[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\nName=org.freedesktop.secrets\nExec=/usr/lib/claude-desktop/x\n",
+            "[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\n",
+            "[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\nExec=\n",
+            '[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\nExec="/unterminated\n',
+            # Duplicate Exec=, SystemdService= injection, missing/extra/wrong section, NUL byte.
+            "[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\nExec=/usr/lib/claude-desktop/a\nExec=/bin/evil\n",
+            "[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\nExec=/usr/lib/claude-desktop/a\nSystemdService=evil.service\n",
+            "Name=com.anthropic.Claude.SearchProvider\nExec=/usr/lib/claude-desktop/a\n",
+            "Name=com.anthropic.Claude.SearchProvider\n[D-BUS Service]\nExec=/usr/lib/claude-desktop/a\n",
+            "[Other]\nName=com.anthropic.Claude.SearchProvider\nExec=/usr/lib/claude-desktop/a\n",
+            "[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\n[D-BUS Service]\nExec=/usr/lib/claude-desktop/a\n",
+            "[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\nExec=/usr/lib/claude-desktop/a\x00\n",
+        ]
+        for bad in bad_services:
+            with self.subTest(bad=bad), self.assertRaises(cli.UpdateError):
+                cli.rewrite_dbus_service(bad, current)
+        with self.assertRaises(cli.UpdateError):
+            cli.rewrite_dbus_service(service, Path("/home/bad\n/current"))
+
+    def test_render_is_single_pass_with_literal_placeholder_in_path(self) -> None:
+        home = Path("/tmp/@SHIM@/home")
+        paths = cli.Paths(
+            home=home,
+            data_home=home / ".local/share",
+            config_home=home / ".config",
+            state_home=home / ".local/state",
+        )
+        rendered = cli._render(cli.LAUNCHER_TEMPLATE, paths)
+        self.assertIn(f"app={paths.current / 'claude-desktop'}\n", rendered)
+        self.assertIn(f"shim={paths.shim_dir}\n", rendered)
+
 
 class HttpTests(unittest.TestCase):
     def _start_server(self, handler_cls):
@@ -879,6 +964,22 @@ class SystemdQuoteTests(unittest.TestCase):
         )
         self.assertEqual(cli.systemd_quote("/home/a b/x"), '"/home/a b/x"')
         self.assertEqual(cli.systemd_quote("/h/50%/x"), "/h/50%%/x")
+
+    def test_rejects_control_chars(self) -> None:
+        for bad in ("/h/a\nb", "/h/a\rb", "/h/a\x00b"):
+            with self.subTest(bad=bad), self.assertRaises(cli.UpdateError):
+                cli.systemd_quote(bad)
+
+    def test_swap_symlink_cleans_up_temp_link_on_replace_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "current"
+            with (
+                mock.patch.object(cli.os, "replace", side_effect=OSError("boom")),
+                self.assertRaises(OSError),
+            ):
+                cli.swap_symlink(link, "versions/1.0.0")
+            self.assertFalse((Path(tmp) / ".current.new").exists())
+            self.assertFalse((Path(tmp) / ".current.new").is_symlink())
 
 
 if __name__ == "__main__":

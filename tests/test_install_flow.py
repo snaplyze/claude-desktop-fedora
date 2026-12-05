@@ -305,6 +305,125 @@ class InstallTests(RepoTestCase):
         self.assertIn("unsafe path", self.err.getvalue())
         self.assertFalse(self.paths.launcher.exists())
 
+    def test_install_scans_proc_once_and_treats_equivalent_version_as_current(self) -> None:
+        self.repo.publish("1.0.0")
+        real_listdir = os.listdir
+        proc_scans = 0
+
+        def count_proc(path="."):
+            nonlocal proc_scans
+            if str(path) == "/proc":
+                proc_scans += 1
+            return real_listdir(path)
+
+        with mock.patch.object(cli.os, "listdir", side_effect=count_proc):
+            self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        self.assertEqual(proc_scans, 1)
+
+        # Debian-equivalent version "1.00.0" (compare_versions == 0) is a no-op without --force.
+        self.repo.entries.clear()
+        self.repo.publish("1.00.0")
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        self.assertIn("already up to date", self.out.getvalue())
+
+    def test_update_skips_unchanged_desktop_caches_and_rebuilds_changed_or_missing(self) -> None:
+        cache_tools = {
+            "update-desktop-database",
+            "update-mime-database",
+            "gtk-update-icon-cache",
+        }
+        self.repo.publish("1.0.0")
+        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        fresh_caches = [c[0] for c in self.tools.calls if c[0] in cache_tools]
+        self.assertEqual(sorted(fresh_caches), sorted(cache_tools))
+
+        # No-change integration update -> 0 cache rebuilds.
+        self.tools.calls.clear()
+        self.repo.publish("1.1.0")
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        self.assertEqual([c[0] for c in self.tools.calls if c[0] in cache_tools], [])
+
+        # Changed icon -> only gtk-update-icon-cache runs.
+        self.tools.calls.clear()
+        files_v2 = default_files("1.2.0")
+        files_v2["usr/share/icons/hicolor/256x256/apps/claude-desktop.png"] = b"\x89PNG changed"
+        self.repo.publish("1.2.0", files=files_v2)
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        self.assertEqual(
+            [c[0] for c in self.tools.calls if c[0] in cache_tools],
+            ["gtk-update-icon-cache"],
+        )
+
+        # Missing cache file on disk -> rebuilt even when integration files are unchanged.
+        (self.paths.applications_dir / "mimeinfo.cache").unlink()
+        self.tools.calls.clear()
+        files_v3 = default_files("1.3.0")
+        files_v3["usr/share/icons/hicolor/256x256/apps/claude-desktop.png"] = b"\x89PNG changed"
+        self.repo.publish("1.3.0", files=files_v3)
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        self.assertEqual(
+            [c[0] for c in self.tools.calls if c[0] in cache_tools],
+            ["update-desktop-database"],
+        )
+
+        # Removing an obsolete icon on update -> triggers gtk-update-icon-cache.
+        files_v4 = dict(files_v3)
+        files_v4["usr/share/icons/hicolor/64x64/apps/extra.png"] = b"\x89PNG extra"
+        self.repo.publish("1.4.0", files=files_v4)
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        self.tools.calls.clear()
+        self.repo.publish("1.5.0", files=files_v3)
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        self.assertEqual(
+            [c[0] for c in self.tools.calls if c[0] in cache_tools],
+            ["gtk-update-icon-cache"],
+        )
+
+        # --force always rebuilds all 3 caches even when integration files are unchanged.
+        self.tools.calls.clear()
+        self.assertEqual(self.main("install", "--force"), 0, self.err.getvalue())
+        self.assertEqual(
+            sorted(c[0] for c in self.tools.calls if c[0] in cache_tools),
+            sorted(cache_tools),
+        )
+
+    def test_invalid_dbus_service_leaves_integration_files_untouched(self) -> None:
+        bad_service_key = (
+            "usr/lib/claude-desktop/resources/gnome-search-provider/"
+            "com.anthropic.Claude.SearchProvider.service"
+        )
+        # 1) Fresh install rejected before writing icons/.desktop/mime/search-provider.
+        bad_v1 = default_files("1.0.0")
+        bad_v1[bad_service_key] = (
+            b"[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\n"
+            b"Exec=/usr/lib/claude-desktop/search-provider\nSystemdService=evil.service\n"
+        )
+        self.repo.publish("1.0.0", files=bad_v1)
+        self.assertEqual(self.main("install"), 1)
+        self.assertFalse(self.paths.desktop_file.exists())
+        self.assertFalse((self.paths.icons_dir / "256x256/apps/claude-desktop.png").exists())
+        self.assertFalse(self.paths.search_ini.exists())
+        self.assertFalse(self.paths.launcher.exists())
+
+        # 2) Failed update leaves existing working integration files intact.
+        self.repo.publish("1.0.0", replace=True)
+        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        orig_icon = (self.paths.icons_dir / "256x256/apps/claude-desktop.png").read_bytes()
+        bad_v2 = default_files("1.1.0")
+        bad_v2["usr/share/icons/hicolor/256x256/apps/claude-desktop.png"] = b"\x89PNG poisoned"
+        bad_v2[bad_service_key] = (
+            b"[D-BUS Service]\nName=org.freedesktop.secrets\n"
+            b"Exec=/usr/lib/claude-desktop/search-provider\n"
+        )
+        self.repo.publish("1.1.0", files=bad_v2)
+        self.assertEqual(self.main("update"), 1)
+        self.assertEqual(
+            (self.paths.icons_dir / "256x256/apps/claude-desktop.png").read_bytes(), orig_icon
+        )
+        self.assertEqual(cli.installed_version(self.paths), "1.0.0")
+
 
 class VerificationTests(RepoTestCase):
     """Every link of the trust chain has to be enforced."""
@@ -693,6 +812,19 @@ class BackgroundCheckTests(RepoTestCase):
         self.assertNotIn("-A", self.notifications()[0])
         self.assertIn("1.1.0", self.notifications()[0][-2])
         self.assertEqual((self.paths.state_dir / "notified").read_text().strip(), "1.1.0")
+        # Fallback must probe the notification daemon only once (not twice via notify()).
+        busctl_probes = [
+            c
+            for c in self.tools.calls
+            if c[:4] == ["busctl", "--user", "status", "org.freedesktop.Notifications"]
+        ]
+        self.assertEqual(len(busctl_probes), 1)
+
+    def test_notify_escapes_pango_markup_in_body(self) -> None:
+        self.tools.calls.clear()
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertTrue(cli.notify("Claude", "bad <a href='x'>&</a>"))
+        self.assertEqual(self.notifications()[-1][-1], "bad &lt;a href='x'&gt;&amp;&lt;/a&gt;")
 
     def test_fallback_to_nonblocking_notify_when_systemd_run_fails(self) -> None:
         self.tools.systemd_run_ok = False
@@ -1011,6 +1143,16 @@ class CoworkTests(CliBaseTestCase):
         self.assertNotIn("'$USER'", text)
         self.assertIn("sudo usermod -aG kvm ", text)
 
+    def test_missing_sudo_raises_update_error(self) -> None:
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=False),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            mock.patch.object(cli.Path, "exists", return_value=True),
+            mock.patch.object(cli.subprocess, "run", side_effect=FileNotFoundError("sudo")),
+        ):
+            self.assertEqual(self.main("cowork", "-y"), 1)
+        self.assertIn("sudo", self.err.getvalue())
+
 
 class SelfUpdateTests(RepoTestCase):
     def serve_release(self, source: str, *, sums_ok: bool = True) -> dict[str, str]:
@@ -1064,6 +1206,15 @@ class DoctorTests(CliBaseTestCase):
         text = self.out.getvalue()
         self.assertIn("ok    installed: 1.0.0", text)
         self.assertIn("Cowork", text)
+
+    def test_doctor_uses_run_command_for_id_and_single_installed_version_call(self) -> None:
+        self.tools.calls.clear()
+        with mock.patch.object(
+            cli, "installed_version", wraps=cli.installed_version
+        ) as iv_spy:
+            self.assertEqual(self.main("doctor"), 0)
+        self.assertEqual(iv_spy.call_count, 1)
+        self.assertTrue(self.tools.ran("id", "-nG"))
 
     def test_doctor_before_install(self) -> None:
         self.assertEqual(self.main("doctor"), 0)
