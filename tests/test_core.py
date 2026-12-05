@@ -130,11 +130,31 @@ class DesktopFileTests(unittest.TestCase):
         self.assertEqual(cli.desktop_quote('/x/"y"'), '"/x/\\\\"y\\\\""')
 
     def test_rewrite_exec_keeps_arguments(self) -> None:
-        text = "[Desktop Entry]\nExec=claude-desktop %u\nTryExec=claude-desktop\nName=Claude\n"
+        text = (
+            "[Desktop Entry]\n"
+            "Exec=claude-desktop %U\n"
+            "TryExec=claude-desktop\n"
+            "Name=Claude\n"
+            "Actions=NewChat;NewCode;\n\n"
+            "[Desktop Action NewChat]\n"
+            "Name=New Chat\n"
+            'Exec=claude-desktop "claude://claude.ai/new?surface=chat&source=desktop_action"\n\n'
+            "[Desktop Action NewCode]\n"
+            "Name=New Claude Code Session\n"
+            'Exec=claude-desktop "claude://code/new?source=desktop_action"\n'
+        )
         out = cli.rewrite_desktop(text, Path("/home/u/.local/bin/claude-desktop"))
-        self.assertIn("Exec=/home/u/.local/bin/claude-desktop %u\n", out)
+        self.assertIn("Exec=/home/u/.local/bin/claude-desktop %U\n", out)
         self.assertIn("TryExec=/home/u/.local/bin/claude-desktop\n", out)
         self.assertIn("Name=Claude\n", out)
+        self.assertIn(
+            'Exec=/home/u/.local/bin/claude-desktop "claude://claude.ai/new?surface=chat&source=desktop_action"\n',
+            out,
+        )
+        self.assertIn(
+            'Exec=/home/u/.local/bin/claude-desktop "claude://code/new?source=desktop_action"\n',
+            out,
+        )
 
 
 class HttpTests(unittest.TestCase):

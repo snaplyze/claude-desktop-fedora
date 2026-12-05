@@ -133,6 +133,13 @@ class GpgKey:
         )  # fmt: skip
         return proc.stdout
 
+    def detach_sign(self, data: bytes) -> bytes:
+        proc = subprocess.run(
+            ["gpg", "--homedir", str(self.home), "--batch", "--yes", "--armor", "--detach-sign"],
+            input=data, check=True, capture_output=True,
+        )  # fmt: skip
+        return proc.stdout
+
     def close(self) -> None:
         subprocess.run(
             ["gpgconf", "--homedir", str(self.home), "--kill", "all"],
@@ -157,6 +164,7 @@ class MockRepo:
         self.valid_until = "Fri, 01 Jan 2100 00:00:00 UTC"
         self.arch = cli.deb_arch()
         self.signer = key
+        self.detached_release = False
         handler = functools.partial(_QuietHandler, directory=str(self.root))
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -227,7 +235,15 @@ class MockRepo:
             "SHA256:\n"
             f" {hashlib.sha256(data).hexdigest()} {len(data)} main/binary-{self.arch}/Packages\n"
         )
-        (self.root / "dists/stable/InRelease").write_text(self.signer.clearsign(release))
+        dists = self.root / "dists/stable"
+        for name in ("InRelease", "Release", "Release.gpg"):
+            (dists / name).unlink(missing_ok=True)
+        if self.detached_release:
+            raw = release.encode()
+            (dists / "Release").write_bytes(raw)
+            (dists / "Release.gpg").write_bytes(self.signer.detach_sign(raw))
+        else:
+            (dists / "InRelease").write_text(self.signer.clearsign(release))
 
     def close(self) -> None:
         self.server.shutdown()

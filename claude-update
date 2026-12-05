@@ -81,6 +81,10 @@ class NetworkError(UpdateError):
 
     exit_code = EXIT_TEMPFAIL
 
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 # ---------------------------------------------------------------------------
 # Paths, context, small helpers
@@ -345,6 +349,10 @@ def http_get(
                     raise UpdateError(f"{url} is larger than the allowed {human_size(max_bytes)}")
                 digest.update(chunk)
                 fh.write(chunk)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        exc.close()
+        raise NetworkError(f"download failed: {url}: {exc}", status=status) from exc
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
         raise NetworkError(f"download failed: {url}: {exc}") from exc
     if expected_size is not None and total != expected_size:
@@ -492,20 +500,15 @@ def select_latest(stanzas: Sequence[dict[str, str]], arch: str) -> DebPackage:
     return best
 
 
-def verify_inrelease(gnupg: Path, inrelease: Path, output: Path, fingerprint: str) -> None:
-    """Check that the pinned key itself signed InRelease; write the signed text."""
-    proc = run_command(
-        [
-            "gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--status-fd", "1",
-            "--output", str(output), "--yes", "--decrypt", str(inrelease),
-        ]
-    )  # fmt: skip
+def _check_gpg_signature(
+    proc: subprocess.CompletedProcess[str], fingerprint: str, label: str
+) -> None:
     if proc.returncode == 127:
         raise UpdateError(
             "gpg is required to verify Anthropic's signature (sudo dnf install gnupg2)"
         )
     if proc.returncode != 0:
-        raise UpdateError("the InRelease signature check failed")
+        raise UpdateError(f"the {label} signature check failed")
     good: set[str] = set()
     pinned: set[str] = set()
     for line in proc.stdout.splitlines():
@@ -518,9 +521,33 @@ def verify_inrelease(gnupg: Path, inrelease: Path, output: Path, fingerprint: st
             pinned.add(parts[2].upper()[-16:])
     if not pinned & good:
         raise UpdateError(
-            f"InRelease is not signed by Anthropic's key ({fingerprint}), "
+            f"{label} is not signed by Anthropic's key ({fingerprint}), "
             "or that key is expired or revoked"
         )
+
+
+def verify_inrelease(gnupg: Path, inrelease: Path, output: Path, fingerprint: str) -> None:
+    """Check that the pinned key itself signed InRelease; write the signed text."""
+    proc = run_command(
+        [
+            "gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--status-fd", "1",
+            "--output", str(output), "--yes", "--decrypt", str(inrelease),
+        ]
+    )  # fmt: skip
+    _check_gpg_signature(proc, fingerprint, "InRelease")
+
+
+def verify_release_detached(
+    gnupg: Path, signature: Path, release: Path, fingerprint: str
+) -> None:
+    """Check that the pinned key itself signed Release via detached Release.gpg."""
+    proc = run_command(
+        [
+            "gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--status-fd", "1",
+            "--verify", "--", str(signature), str(release),
+        ]
+    )  # fmt: skip
+    _check_gpg_signature(proc, fingerprint, "Release.gpg")
 
 
 def resolve_latest(upstream: Upstream, arch: str, work: Path) -> DebPackage:
@@ -554,14 +581,33 @@ def resolve_latest(upstream: Upstream, arch: str, work: Path) -> DebPackage:
             raise UpdateError("the signing key does not have the expected fingerprint")
 
         inrelease = work / "InRelease"
-        http_get(
-            f"{upstream.repo_url}/dists/stable/InRelease",
-            inrelease,
-            max_bytes=MAX_TEXT_BYTES,
-            allow_insecure=upstream.allow_insecure,
-        )
         release = work / "Release"
-        verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint)
+        try:
+            http_get(
+                f"{upstream.repo_url}/dists/stable/InRelease",
+                inrelease,
+                max_bytes=MAX_TEXT_BYTES,
+                allow_insecure=upstream.allow_insecure,
+            )
+        except NetworkError as exc:
+            if exc.status != 404:
+                raise
+            release_gpg = work / "Release.gpg"
+            http_get(
+                f"{upstream.repo_url}/dists/stable/Release",
+                release,
+                max_bytes=MAX_TEXT_BYTES,
+                allow_insecure=upstream.allow_insecure,
+            )
+            http_get(
+                f"{upstream.repo_url}/dists/stable/Release.gpg",
+                release_gpg,
+                max_bytes=MAX_TEXT_BYTES,
+                allow_insecure=upstream.allow_insecure,
+            )
+            verify_release_detached(gnupg, release_gpg, release, upstream.key_fingerprint)
+        else:
+            verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint)
     finally:
         run_command(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], timeout=15)
 

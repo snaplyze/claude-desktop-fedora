@@ -14,8 +14,9 @@ and this project follows [Semantic Versioning](https://semver.org/).
   `cowork`, `self-update`, `uninstall` and `verify-upstream`.
 - Installs Anthropic's official Claude Desktop into `~/.local` without sudo,
   from Anthropic's signed APT repository. The signing key fingerprint is
-  pinned; `InRelease`, `Valid-Until`, `Packages` and package checksums are
-  all verified, and the package is unpacked without `dpkg`.
+  pinned; `InRelease` (with HTTP 404 fallback to `Release` + `Release.gpg`),
+  `Valid-Until`, `Packages` and package checksums are all verified, and the
+  package is unpacked without `dpkg`.
 - Versioned install layout with an atomic `current` symlink swap; the previous
   version is kept so a running Claude is not pulled out from under itself.
 - Manifest-based uninstall that removes only files this tool installed.

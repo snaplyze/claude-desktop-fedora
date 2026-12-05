@@ -26,7 +26,7 @@ A single-file Python CLI.
 
 | Area | Functions |
 | --- | --- |
-| Trust chain | `resolve_latest`, `verify_inrelease`, `parse_release`, `parse_packages`, `select_latest` |
+| Trust chain | `resolve_latest`, `verify_inrelease`, `verify_release_detached`, `parse_release`, `parse_packages`, `select_latest` |
 | Unpacking | `extract_ar_data_member`, `extract_data_archive`, `validate_layout` |
 | Install | `cmd_install`, `activate`, `install_integration`, `install_launchers` |
 | Background | `timer_enable`, `cmd_background_check`, `notify` |
@@ -35,9 +35,13 @@ A single-file Python CLI.
 
 1. `key.asc` is imported into a throw-away `GNUPGHOME`; its fingerprint must equal
    `KEY_FINGERPRINT`.
-2. `InRelease` is verified with `gpg --decrypt`; the status output must contain a
-   `VALIDSIG` whose primary key is the pinned fingerprint and a matching `GOODSIG`.
-   A second key placed in `key.asc` therefore cannot sign for Anthropic.
+2. `InRelease` is fetched first and verified with `gpg --decrypt`; if `InRelease`
+   returns HTTP 404 (as Anthropic's repository currently serves detached signatures),
+   `Release` and `Release.gpg` are fetched and verified with `gpg --verify`.
+   In both cases the status output must contain a `VALIDSIG` whose primary key is
+   the pinned fingerprint and a matching `GOODSIG`. A bad `InRelease` never falls
+   back to `Release.gpg`, and a second key placed in `key.asc` cannot sign for
+   Anthropic.
 3. `Valid-Until` must be in the future (stops replay of an old signed index).
 4. The SHA-256 of `Packages` must match the signed `Release` entry.
 5. The chosen `Filename`, `Version`, `SHA256` and `Size` are validated against strict

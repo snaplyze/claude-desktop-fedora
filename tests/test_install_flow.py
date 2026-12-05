@@ -256,6 +256,64 @@ class VerificationTests(CliTestCase):
         with mock.patch.object(self.tools, "real", no_gpg):
             self.assertRejected("gpg is required")
 
+    def test_detached_release_and_sig_install(self) -> None:
+        self.repo.detached_release = True
+        self.repo.publish("18.35363.2")
+        self.assertFalse((self.repo.root / "dists/stable/InRelease").exists())
+        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        self.assertEqual(cli.installed_version(self.paths), "18.35363.2")
+
+    def test_detached_tampered_release_is_rejected(self) -> None:
+        self.repo.detached_release = True
+        self.repo.publish("1.0.0")
+        path = self.repo.root / "dists/stable/Release"
+        path.write_text(path.read_text().replace("Mock", "Evil"))
+        self.assertRejected("Release.gpg")
+
+    def test_detached_signed_by_another_key_is_rejected(self) -> None:
+        self.repo.detached_release = True
+        self.repo.publish("1.0.0")
+        other = GpgKey(self.tmp, "mallory")
+        self.addCleanup(other.close)
+        self.repo.signer = other
+        self.repo.write_index()
+        self.assertRejected("Release.gpg")
+
+    def test_detached_second_key_in_key_file_is_rejected(self) -> None:
+        self.repo.detached_release = True
+        self.repo.publish("1.0.0")
+        other = GpgKey(self.tmp, "mallory")
+        self.addCleanup(other.close)
+        (self.repo.root / "key.asc").write_text(self.key.armored + other.armored)
+        self.repo.signer = other
+        self.repo.write_index()
+        self.assertRejected("not signed by Anthropic's key")
+
+    def test_detached_clearsigned_blob_as_sig_is_rejected(self) -> None:
+        # Release.gpg must be a detached signature over Release, not a
+        # clearsigned blob carrying unrelated text.
+        self.repo.detached_release = True
+        self.repo.publish("1.0.0")
+        (self.repo.root / "dists/stable/Release.gpg").write_text(
+            self.key.clearsign("Valid-Until: Fri, 01 Jan 2100 00:00:00 UTC\n")
+        )
+        self.assertRejected("Release.gpg")
+
+    def test_detached_expired_index_is_rejected(self) -> None:
+        self.repo.detached_release = True
+        self.repo.valid_until = "Mon, 01 Jan 2024 00:00:00 UTC"
+        self.repo.publish("1.0.0")
+        self.assertRejected("expired")
+
+    def test_bad_inrelease_does_not_fall_back_to_detached(self) -> None:
+        # Even if a valid Release + Release.gpg sit alongside a tampered
+        # InRelease, a non-404 InRelease failure must abort immediately.
+        self.repo.detached_release = True
+        self.repo.publish("1.0.0")
+        inrelease = self.repo.root / "dists/stable/InRelease"
+        inrelease.write_text("tampered inline release\n")
+        self.assertRejected("InRelease")
+
 
 class CheckAndStatusTests(CliTestCase):
     def test_check_exit_codes(self) -> None:

@@ -26,7 +26,8 @@ or with `claude-desktop`.
 
 1. Downloads Anthropic's signing key and checks that its fingerprint is the one
    pinned in `claude-update`.
-2. Verifies that `InRelease` is signed by that key and has not expired.
+2. Verifies that the repository's `InRelease` (or `Release` + `Release.gpg`) is
+   signed by that key and has not expired.
 3. Checks the `Packages` index and then the `.deb` against the signed checksums.
 4. Unpacks the package itself (no `dpkg` needed) into
    `~/.local/share/claude-desktop-fedora/versions/<version>` and switches the
