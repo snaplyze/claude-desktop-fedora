@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-06
+
 ### Fixed
 
 - Check actual read/write access on `/dev/kvm` and `/dev/vhost-vsock`

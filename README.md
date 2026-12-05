@@ -165,7 +165,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and i
 ```json
 // claude-update status --json
 {
-  "cli_version": "0.2.1",
+  "cli_version": "0.2.2",
   "installed": "18.35363.2",
   "app_path": "/home/user/.local/share/claude-desktop-fedora/versions/18.35363.2",
   "launcher": "/home/user/.local/bin/claude-desktop",
