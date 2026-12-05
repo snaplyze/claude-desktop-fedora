@@ -57,7 +57,9 @@ desktop entry and the search-provider service.
 ## Updates
 
 A systemd user timer checks once a day. By default you get a desktop
-notification; `claude-update config --auto-update on` makes it install the update
+notification with an **Update** button (falling back to a plain notification if
+`systemd-run` is unavailable, and skipped quietly when no notification daemon is
+running); `claude-update config --auto-update on` installs updates automatically
 instead. The previous version is kept next to the new one, so a running Claude
 keeps working until you restart it.
 

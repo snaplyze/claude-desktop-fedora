@@ -20,7 +20,9 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - Versioned install layout with an atomic `current` symlink swap; the previous
   version is kept so a running Claude is not pulled out from under itself.
 - Manifest-based uninstall that removes only files this tool installed.
-- Daily systemd user timer: notify by default, optional automatic updates.
+- Daily systemd user timer: desktop notification with an **Update** action
+  button by default (via transient `systemd-run` unit, with non-blocking
+  fallback and missing-daemon handling), or optional automatic updates.
 - Fedora Atomic aware `cowork` command (prints `rpm-ostree` steps instead of
   running `dnf`).
 - `install.sh` / `uninstall.sh` bootstrap shims with SHA-256 verification,

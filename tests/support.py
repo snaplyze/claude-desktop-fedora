@@ -257,6 +257,10 @@ class FakeTools:
         self.real = cli.run_command
         self.calls: list[list[str]] = []
         self.timer_active = True
+        self.notify_daemon = True
+        self.systemd_run_ok = True
+        self.notify_stdout = ""
+        self.notify_returncode = 0
 
     def __call__(self, args, **kwargs):
         args = list(args)
@@ -264,9 +268,21 @@ class FakeTools:
             return self.real(args, **kwargs)
         self.calls.append(args)
         code = 0
+        stdout = ""
         if args[:3] == ["systemctl", "--user", "is-active"] and not self.timer_active:
             code = 3
-        return subprocess.CompletedProcess(args, code, "", "")
+        elif args[:4] == ["busctl", "--user", "status", "org.freedesktop.Notifications"] and (
+            not self.notify_daemon
+        ):
+            code = 1
+        elif args[0] == "gdbus" and not self.notify_daemon:
+            stdout = "(false,)\n"
+        elif args[0] == "systemd-run" and not self.systemd_run_ok:
+            code = 1
+        elif args[0] == "notify-send":
+            code = self.notify_returncode
+            stdout = self.notify_stdout
+        return subprocess.CompletedProcess(args, code, stdout, "")
 
     def ran(self, *prefix: str) -> bool:
         return any(call[: len(prefix)] == list(prefix) for call in self.calls)

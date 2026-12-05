@@ -385,20 +385,89 @@ class BackgroundCheckTests(CliTestCase):
     def notifications(self) -> list[list[str]]:
         return [c for c in self.tools.calls if c[0] == "notify-send"]
 
+    def transient_notifies(self) -> list[list[str]]:
+        return [c for c in self.tools.calls if c[0] == "systemd-run"]
+
     def test_notifies_once_per_version(self) -> None:
-        self.assertEqual(self.main("background-check"), 0)
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("background-check"), 0)
+            self.assertEqual(len(self.transient_notifies()), 1)
+            self.assertEqual(self.transient_notifies()[0][-2:], ["_notify-wait", "1.1.0"])
+            self.assertEqual(cli.installed_version(self.paths), "1.0.0")
+            self.main("background-check")
+            self.assertEqual(len(self.transient_notifies()), 1)
+            self.repo.publish("1.2.0")
+            self.main("background-check")
+            self.assertEqual(len(self.transient_notifies()), 2)
+            self.assertEqual(self.transient_notifies()[1][-2:], ["_notify-wait", "1.2.0"])
+
+    def test_missing_notification_daemon_skips_notify_and_marker(self) -> None:
+        self.tools.notify_daemon = False
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.transient_notifies(), [])
+        self.assertEqual(self.notifications(), [])
+        self.assertFalse((self.paths.state_dir / "notified").exists())
+
+    def test_missing_notify_send_skips_notify_and_marker(self) -> None:
+        with mock.patch.object(cli, "have", side_effect=lambda tool: tool != "notify-send"):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.transient_notifies(), [])
+        self.assertEqual(self.notifications(), [])
+        self.assertFalse((self.paths.state_dir / "notified").exists())
+
+    def test_fallback_to_nonblocking_notify_without_systemd_run(self) -> None:
+        with mock.patch.object(cli, "have", side_effect=lambda tool: tool != "systemd-run"):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.transient_notifies(), [])
         self.assertEqual(len(self.notifications()), 1)
+        self.assertNotIn("-A", self.notifications()[0])
         self.assertIn("1.1.0", self.notifications()[0][-2])
-        self.assertEqual(cli.installed_version(self.paths), "1.0.0")
-        self.main("background-check")
+        self.assertEqual((self.paths.state_dir / "notified").read_text().strip(), "1.1.0")
+
+    def test_fallback_to_nonblocking_notify_when_systemd_run_fails(self) -> None:
+        self.tools.systemd_run_ok = False
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("background-check"), 0)
         self.assertEqual(len(self.notifications()), 1)
-        self.repo.publish("1.2.0")
-        self.main("background-check")
-        self.assertEqual(len(self.notifications()), 2)
+        self.assertNotIn("-A", self.notifications()[0])
+
+    def test_notify_wait_runs_update_on_action_and_notifies_result(self) -> None:
+        self.tools.notify_stdout = "update\n"
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("_notify-wait", "1.1.0"), 0, self.err.getvalue())
+        self.assertEqual(cli.installed_version(self.paths), "1.1.0")
+        notifies = self.notifications()
+        self.assertEqual(len(notifies), 2)
+        self.assertIn("-A", notifies[0])
+        self.assertIn("update=Update", notifies[0])
+        self.assertIn("updated to 1.1.0", notifies[1][-2])
+
+    def test_notify_wait_does_nothing_when_dismissed_or_timed_out(self) -> None:
+        self.tools.notify_stdout = ""
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("_notify-wait", "1.1.0"), 0)
+        self.assertEqual(cli.installed_version(self.paths), "1.0.0")
+        self.assertEqual(len(self.notifications()), 1)
+
+        self.tools.calls.clear()
+        self.tools.notify_returncode = 124
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("_notify-wait", "1.1.0"), 0)
+        self.assertEqual(cli.installed_version(self.paths), "1.0.0")
+
+    def test_notify_wait_reports_failure_notification(self) -> None:
+        self.tools.notify_stdout = "update\n"
+        self.repo.close()
+        with mock.patch.object(cli, "have", return_value=True):
+            rc = self.main("_notify-wait", "1.1.0")
+        self.assertEqual(rc, cli.EXIT_TEMPFAIL)
+        self.assertIn("update failed", self.notifications()[-1][-2])
 
     def test_auto_update_installs(self) -> None:
-        self.assertEqual(self.main("config", "--auto-update", "on"), 0)
-        self.assertEqual(self.main("background-check"), 0, self.err.getvalue())
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("config", "--auto-update", "on"), 0)
+            self.assertEqual(self.main("background-check"), 0, self.err.getvalue())
         self.assertEqual(cli.installed_version(self.paths), "1.1.0")
         self.assertIn("updated to 1.1.0", self.notifications()[0][-2])
 

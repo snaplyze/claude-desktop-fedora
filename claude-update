@@ -66,6 +66,8 @@ DESKTOP_EXEC_RESERVED = frozenset(" \t\n\"'\\><~|&;$*?#()`")
 
 COWORK_PACKAGES = ("qemu-system-x86-core", "edk2-ovmf", "virtiofsd")
 DEFAULT_CONFIG: dict[str, Any] = {"auto_update": False, "timer": True}
+NOTIFY_UNIT = f"{NAME}-notify"
+NOTIFY_TIMEOUT = 3600
 EXIT_UPDATE_AVAILABLE = 100
 EXIT_TEMPFAIL = 75
 
@@ -1079,8 +1081,65 @@ def timer_active() -> bool:
     )
 
 
-def notify(summary: str, body: str = "") -> None:
-    run_command(["notify-send", "-a", "Claude", "-i", "claude-desktop", summary, body], timeout=15)
+def has_notification_daemon() -> bool:
+    if not have("notify-send"):
+        return False
+    proc = run_command(
+        ["busctl", "--user", "status", "org.freedesktop.Notifications"], timeout=10
+    )
+    if proc.returncode != 127:
+        return proc.returncode == 0
+    probe = run_command(
+        [
+            "gdbus",
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            "org.freedesktop.Notifications",
+        ],
+        timeout=10,
+    )
+    return probe.returncode == 0 and "(true,)" in probe.stdout
+
+
+def notify(summary: str, body: str = "") -> bool:
+    if not has_notification_daemon():
+        return False
+    proc = run_command(
+        ["notify-send", "-a", "Claude", "-i", "claude-desktop", "--", summary, body],
+        timeout=15,
+    )
+    return proc.returncode == 0
+
+
+def notify_update(ctx: Ctx, version: str) -> bool:
+    if not has_notification_daemon():
+        return False
+    if have("systemd-run"):
+        cli_path = ctx.paths.cli if ctx.paths.cli.is_file() else Path(__file__).resolve()
+        cmd = [
+            "systemd-run",
+            "--user",
+            f"--unit={NOTIFY_UNIT}",
+            "--collect",
+            f"--property=RuntimeMaxSec={NOTIFY_TIMEOUT}",
+            "--",
+            sys.executable,
+            str(cli_path),
+            "_notify-wait",
+            version,
+        ]
+        if run_command(cmd, timeout=15).returncode == 0:
+            return True
+        run_command(["systemctl", "--user", "stop", f"{NOTIFY_UNIT}.service"], timeout=15)
+        if run_command(cmd, timeout=15).returncode == 0:
+            return True
+    return notify(f"Claude Desktop {version} is available", f"Run: {NAME} update")
 
 
 # ---------------------------------------------------------------------------
@@ -1267,10 +1326,47 @@ def cmd_background_check(ctx: Ctx) -> int:
     with contextlib.suppress(OSError):
         if marker.read_text(encoding="utf-8").strip() == pkg.version:
             return 0
-    notify(f"Claude Desktop {pkg.version} is available", f"Run: {NAME} update")
+    if not notify_update(ctx, pkg.version):
+        return 0
     paths.state_dir.mkdir(parents=True, exist_ok=True)
     write_file_atomic(marker, pkg.version + "\n")
     return 0
+
+
+def cmd_notify_wait(ctx: Ctx, version: str) -> int:
+    if not VERSION_RE.match(version):
+        raise UpdateError(f"invalid version for notification: {version!r}")
+    if not has_notification_daemon():
+        return 0
+    proc = run_command(
+        [
+            "notify-send",
+            "-a",
+            "Claude",
+            "-i",
+            "claude-desktop",
+            "-A",
+            "update=Update",
+            "--",
+            f"Claude Desktop {version} is available",
+            f"Click Update or run: {NAME} update",
+        ],
+        timeout=NOTIFY_TIMEOUT,
+    )
+    if proc.returncode != 0 or proc.stdout.strip() != "update":
+        return 0
+    try:
+        rc = cmd_install(ctx, update_only=True)
+    except UpdateError as exc:
+        notify("Claude Desktop update failed", str(exc))
+        return exc.exit_code
+    if rc == 0:
+        installed = installed_version(ctx.paths) or version
+        notify(
+            f"Claude Desktop updated to {installed}",
+            "Restart Claude to use it." if running_pids(ctx.paths) else "",
+        )
+    return rc
 
 
 def cmd_uninstall(ctx: Ctx, *, remove_self: bool, dry_run: bool, assume_yes: bool) -> int:
@@ -1600,6 +1696,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("background-check")  # used by the systemd service
+    p = sub.add_parser("_notify-wait", help=argparse.SUPPRESS)
+    p.add_argument("version")
     return parser
 
 
@@ -1649,6 +1747,8 @@ def main(
                 return cmd_verify_upstream(ctx, download=args.download)
             case "background-check":
                 return cmd_background_check(ctx)
+            case "_notify-wait":
+                return cmd_notify_wait(ctx, args.version)
     except UpdateError as exc:
         print(f"error: {exc}", file=ctx.err)
         return exc.exit_code
