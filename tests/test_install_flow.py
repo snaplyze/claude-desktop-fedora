@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -1196,17 +1197,35 @@ class TimerAndConfigTests(CliBaseTestCase):
             self.assertEqual(self.main("timer", "disable"), 1)
 
 
+@contextlib.contextmanager
+def _patch_system_paths(present: set[str], *, accessible: set[str]):
+    real_exists = Path.exists
+    real_access = os.access
+
+    def fake_exists(path_obj: Path) -> bool:
+        s = str(path_obj)
+        if s.startswith(("/dev/", "/usr/share/OVMF/", "/usr/share/edk2/", "/usr/libexec/")):
+            return s in present
+        return real_exists(path_obj)
+
+    def fake_access(path_obj, mode, *args, **kwargs) -> bool:
+        s = os.fspath(path_obj)
+        if isinstance(s, str) and s.startswith("/dev/"):
+            if mode != (os.R_OK | os.W_OK):
+                raise AssertionError(f"expected R_OK|W_OK check on {s}, got mode={mode!r}")
+            return s in accessible
+        return real_access(path_obj, mode, *args, **kwargs)
+
+    with (
+        mock.patch.object(Path, "exists", fake_exists),
+        mock.patch.object(os, "access", fake_access),
+    ):
+        yield
+
+
 class CoworkTests(CliBaseTestCase):
-    def _patch_system_paths(self, present: set[str]):
-        real_exists = Path.exists
-
-        def fake_exists(path_obj: Path) -> bool:
-            s = str(path_obj)
-            if s.startswith(("/dev/", "/usr/share/OVMF/", "/usr/share/edk2/", "/usr/libexec/")):
-                return s in present
-            return real_exists(path_obj)
-
-        return mock.patch.object(Path, "exists", fake_exists)
+    def _patch_system_paths(self, present: set[str], *, accessible: set[str] | None = None):
+        return _patch_system_paths(present, accessible=set() if accessible is None else accessible)
 
     def test_atomic_prints_instructions_and_runs_nothing(self) -> None:
         with (
@@ -1219,7 +1238,7 @@ class CoworkTests(CliBaseTestCase):
         run.assert_not_called()
         text = self.out.getvalue()
         self.assertIn("rpm-ostree install qemu-system-x86-core edk2-ovmf virtiofsd", text)
-        self.assertIn("reboot", text)
+        self.assertIn("Then reboot and log out and in again.", text)
 
     def test_dry_run_on_classic_fedora(self) -> None:
         with (
@@ -1287,6 +1306,8 @@ class CoworkTests(CliBaseTestCase):
         run.assert_not_called()
 
         # 3) Accepted run executes all 4 steps and succeeds.
+        self.out.truncate(0)
+        self.out.seek(0)
         with (
             mock.patch.object(cli, "is_atomic", return_value=False),
             mock.patch.object(cli.platform, "machine", return_value="x86_64"),
@@ -1297,6 +1318,7 @@ class CoworkTests(CliBaseTestCase):
         ):
             self.assertEqual(self.main("cowork", "-y"), 0, self.err.getvalue())
         self.assertEqual(run.call_count, 4)
+        self.assertIn("log out and in, then restart Claude Desktop", self.out.getvalue())
 
         # 4) Failed sudo step aborts with UpdateError (exit 1).
         self.err.truncate(0)
@@ -1321,6 +1343,47 @@ class CoworkTests(CliBaseTestCase):
         ):
             self.assertEqual(self.main("cowork", "-y"), 1)
         self.assertIn("sudo", self.err.getvalue())
+
+    def test_cowork_skips_kvm_group_when_devices_are_accessible(self) -> None:
+        # 1) Classic Fedora: /dev/kvm is already R/W (0666/uaccess) and vhost-vsock is not yet loaded.
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=False),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths({"/dev/kvm"}, accessible={"/dev/kvm"}),
+            mock.patch.object(
+                cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+            ) as run,
+        ):
+            self.assertEqual(self.main("cowork", "-y"), 0, self.err.getvalue())
+        self.assertEqual(run.call_count, 3)
+        self.assertFalse(any("usermod" in call.args[0] for call in run.call_args_list))
+        self.assertIn("Cowork prerequisites are ready: restart Claude Desktop", self.out.getvalue())
+        self.assertNotIn("log out", self.out.getvalue())
+
+        # 2) Fedora Atomic: omits usermod and logout instruction when /dev/kvm is already R/W.
+        self.out.truncate(0)
+        self.out.seek(0)
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=True),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths({"/dev/kvm", "/dev/vhost-vsock"}, accessible={"/dev/kvm", "/dev/vhost-vsock"}),
+        ):
+            self.assertEqual(self.main("cowork"), 0)
+        atomic_text = self.out.getvalue()
+        self.assertNotIn("usermod", atomic_text)
+        self.assertNotIn("log out", atomic_text)
+        self.assertIn("Then reboot.", atomic_text)
+
+        # 3) If /dev/vhost-vsock exists but is NOT accessible, usermod -aG kvm is still included.
+        self.out.truncate(0)
+        self.out.seek(0)
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=False),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths({"/dev/kvm", "/dev/vhost-vsock"}, accessible={"/dev/kvm"}),
+        ):
+            self.assertEqual(self.main("cowork", "--dry-run"), 0)
+        self.assertIn("sudo usermod -aG kvm ", self.out.getvalue())
 
 
 class SelfUpdateTests(RepoTestCase):
@@ -1518,16 +1581,8 @@ class SelfUpdateTests(RepoTestCase):
 
 
 class DoctorTests(CliBaseTestCase):
-    def _patch_system_paths(self, present: set[str]):
-        real_exists = Path.exists
-
-        def fake_exists(path_obj: Path) -> bool:
-            s = str(path_obj)
-            if s.startswith(("/dev/", "/usr/share/OVMF/", "/usr/share/edk2/", "/usr/libexec/")):
-                return s in present
-            return real_exists(path_obj)
-
-        return mock.patch.object(Path, "exists", fake_exists)
+    def _patch_system_paths(self, present: set[str], *, accessible: set[str] | None = None):
+        return _patch_system_paths(present, accessible=present if accessible is None else accessible)
 
     def test_doctor_all_good_and_gnome_warning_isolated_from_host(self) -> None:
         repo = MockRepo(self.tmp, cached_gpg_key("anthropic-mock"))
@@ -1679,6 +1734,85 @@ class DoctorTests(CliBaseTestCase):
         self.tools.kwallet_empty = True
         secrets_empty_kw = run_doctor(XDG_CURRENT_DESKTOP="KDE")
         self.assertIn("warn  KWallet has no wallet", secrets_empty_kw)
+
+    def test_doctor_kvm_and_vsock_access_checks(self) -> None:
+        repo = MockRepo(self.tmp, cached_gpg_key("anthropic-mock"))
+        self.addCleanup(repo.close)
+        repo.publish("1.0.0")
+        self.main("install", upstream=repo.upstream())
+        all_devices = {"/dev/kvm", "/dev/vhost-vsock", "/usr/share/OVMF/OVMF_CODE.fd"}
+
+        def run_doctor(present: set[str], accessible: set[str]) -> str:
+            self.out.truncate(0)
+            self.out.seek(0)
+            self.tools.calls.clear()
+            env = {
+                "PATH": f"{self.paths.bin_dir}:/usr/bin",
+                "XDG_CURRENT_DESKTOP": "GNOME",
+            }
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(cli, "have", return_value=True),
+                self._patch_system_paths(present, accessible=accessible),
+            ):
+                self.assertEqual(self.main("doctor"), 0)
+            return self.out.getvalue()
+
+        # 1) Fedora default: /dev/kvm and /dev/vhost-vsock are R/W (0666/uaccess), NOT in kvm group.
+        self.tools.groups_stdout = "wheel\n"
+        ok_text = run_doctor(all_devices, {"/dev/kvm", "/dev/vhost-vsock"})
+        self.assertIn("ok    /dev/kvm access", ok_text)
+        self.assertIn("ok    /dev/vhost-vsock", ok_text)
+        self.assertIn("All good.", ok_text)
+        self.assertNotIn("warn  ", ok_text)
+        self.assertFalse(self.tools.ran("id", "-nG"))
+
+        # 2) Restricted /dev/kvm (0660 root:kvm) when user is NOT in kvm group.
+        no_access_text = run_doctor(all_devices, {"/dev/vhost-vsock"})
+        self.assertIn("warn  no access to /dev/kvm (not in the kvm group)", no_access_text)
+        self.assertIn("claude-update cowork, then log out and in", no_access_text)
+        self.assertTrue(self.tools.ran("id", "-nG"))
+
+        # 3) Unreadable /dev/kvm even when user IS in kvm group warns about device permissions.
+        self.tools.groups_stdout = "wheel kvm\n"
+        bad_perm_text = run_doctor(all_devices, {"/dev/vhost-vsock"})
+        self.assertIn("warn  /dev/kvm is not readable/writable", bad_perm_text)
+        self.assertIn("check udev permissions on /dev/kvm", bad_perm_text)
+
+        # 4) Unreadable /dev/vhost-vsock distinguishes missing kvm group vs broken udev perms,
+        # and caches id -nG across both devices when both are unreadable.
+        self.tools.groups_stdout = "wheel\n"
+        vsock_no_group = run_doctor(all_devices, {"/dev/kvm"})
+        self.assertIn("ok    /dev/kvm access", vsock_no_group)
+        self.assertIn("warn  /dev/vhost-vsock is not readable/writable", vsock_no_group)
+        self.assertIn("fix: claude-update cowork, then log out and in", vsock_no_group)
+
+        self.tools.groups_stdout = "wheel kvm\n"
+        vsock_in_group = run_doctor(all_devices, {"/dev/kvm"})
+        self.assertIn("ok    /dev/kvm access", vsock_in_group)
+        self.assertIn(
+            "warn  /dev/vhost-vsock is not readable/writable (even though in the kvm group)",
+            vsock_in_group,
+        )
+        self.assertIn("fix: check udev permissions on /dev/vhost-vsock", vsock_in_group)
+
+        both_bad = run_doctor(all_devices, set())
+        self.assertIn("check udev permissions on /dev/kvm", both_bad)
+        self.assertIn("check udev permissions on /dev/vhost-vsock", both_bad)
+        self.assertEqual(self.tools.calls.count(["id", "-nG"]), 1)
+
+        # 5) Direct check of _device_accessible against real filesystem permissions.
+        probe_file = self.tmp / "dev-probe"
+        self.assertFalse(cli._device_accessible(probe_file))
+        probe_file.write_text("")
+        probe_file.chmod(0o600)
+        self.assertTrue(cli._device_accessible(probe_file))
+        if os.geteuid() != 0:
+            probe_file.chmod(0o400)
+            self.assertFalse(cli._device_accessible(probe_file))
+            probe_file.chmod(0o200)
+            self.assertFalse(cli._device_accessible(probe_file))
+            probe_file.chmod(0o600)
 
 
 if __name__ == "__main__":

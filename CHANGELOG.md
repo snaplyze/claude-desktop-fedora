@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Check actual read/write access on `/dev/kvm` and `/dev/vhost-vsock`
+  (`os.access(..., R_OK | W_OK)`) in `claude-update doctor` and
+  `claude-update cowork`, avoiding false `not in the kvm group` warnings and
+  unnecessary `usermod -aG kvm` steps on Fedora systems where udev already
+  grants `/dev/kvm` access (`0666`/`uaccess`).
+
 ## [0.2.1] - 2026-12-06
 
 ### Fixed
