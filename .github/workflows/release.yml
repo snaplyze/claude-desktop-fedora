@@ -8,16 +8,15 @@ on:
 permissions: {}
 
 jobs:
-  verify:
-    name: Verify (Python ${{ matrix.python-version }})
+  validate:
+    name: Validate, lint, and stage assets
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    outputs:
+      sums_sha256: ${{ steps.stage.outputs.sums_sha256 }}
+      notes_sha256: ${{ steps.stage.outputs.notes_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,14 +27,12 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.15"
           cache: 'pip'
-          cache-dependency-path: |
-            requirements-test.txt
-            requirements-lint.txt
+          cache-dependency-path: requirements-lint.txt
 
-      - name: Install development tools
-        run: python -m pip install --require-hashes -r requirements-dev.txt
+      - name: Install lint dependencies
+        run: python -m pip install --require-hashes -r requirements-lint.txt
 
       - name: Validate tag, ancestry, CLI version, and changelog
         run: |
@@ -51,7 +48,8 @@ jobs:
             echo "Release commit ${GITHUB_SHA} is not an ancestor of refs/remotes/origin/main" >&2
             exit 1
           fi
-          python - "$tag" <<'PY'
+          python - "$tag" "dist/RELEASE_NOTES.md" <<'PY'
+          import datetime
           import importlib.machinery
           import importlib.util
           import re
@@ -59,6 +57,7 @@ jobs:
           from pathlib import Path
 
           tag = sys.argv[1]
+          notes_out = Path(sys.argv[2])
           expected = tag.removeprefix("v")
           loader = importlib.machinery.SourceFileLoader("claude_update", "claude-update")
           spec = importlib.util.spec_from_loader("claude_update", loader)
@@ -70,30 +69,115 @@ jobs:
           if mod.VERSION != expected:
               sys.exit(f"Tag {tag} does not match claude-update VERSION={mod.VERSION!r}")
 
-          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          pattern = rf"^## \[{re.escape(expected)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$"
-          if not re.search(pattern, changelog, flags=re.MULTILINE):
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          start_idx = None
+          heading_line = None
+          for idx, line in enumerate(lines):
+              if re.match(r"^## \[", line):
+                  if line.strip() == "## [Unreleased]":
+                      continue
+                  start_idx = idx
+                  heading_line = line
+                  break
+
+          if start_idx is None or heading_line is None:
+              sys.exit("CHANGELOG.md is missing a dated release section")
+
+          match = re.match(
+              r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\] - ([0-9]{4}-[0-9]{2}-[0-9]{2})\Z",
+              heading_line,
+          )
+          if not match:
+              sys.exit(f"Newest CHANGELOG.md section heading is malformed: {heading_line!r}")
+
+          changelog_ver, changelog_date = match.groups()
+          try:
+              datetime.date.fromisoformat(changelog_date)
+          except ValueError as exc:
               sys.exit(
-                  f"CHANGELOG.md is missing a dated release section matching '## [{expected}] - YYYY-MM-DD'"
+                  f"Newest CHANGELOG.md section has an invalid date {changelog_date!r}: {exc}"
               )
 
-          print(f"Verified tag {tag} matches VERSION={mod.VERSION} and CHANGELOG.md")
+          if changelog_ver != expected:
+              sys.exit(
+                  f"Newest CHANGELOG.md section is {changelog_ver!r}, expected {expected!r} for tag {tag}"
+              )
+
+          body_lines = []
+          for line in lines[start_idx + 1 :]:
+              if line.startswith("## ["):
+                  break
+              body_lines.append(line)
+
+          body = "\n".join(body_lines).strip()
+          if not body:
+              sys.exit(f"CHANGELOG.md section for {expected} has no release notes")
+
+          notes_out.parent.mkdir(parents=True, exist_ok=True)
+          notes_out.write_text(body + "\n", encoding="utf-8")
+          print(
+              f"Verified tag {tag} matches VERSION={mod.VERSION} and newest CHANGELOG.md section ({changelog_date})"
+          )
           PY
 
-      - name: Run pre-release checks
-        run: make check PYTHON=python
+      - name: Run lint checks
+        run: make lint PYTHON=python
 
-      - name: Dry-run asset staging and SHA256SUMS
+      - name: Stage assets and generate SHA256SUMS
+        id: stage
         run: |
           mkdir -p dist
           install -m 0755 claude-update dist/claude-update
           install -m 0755 install.sh dist/install.sh
-          (cd dist && sha256sum claude-update install.sh > SHA256SUMS)
+          install -m 0755 uninstall.sh dist/uninstall.sh
+          (cd dist && sha256sum claude-update install.sh uninstall.sh > SHA256SUMS)
           (cd dist && sha256sum -c --strict SHA256SUMS)
+          {
+            echo "sums_sha256=$(sha256sum dist/SHA256SUMS | awk '{print $1}')"
+            echo "notes_sha256=$(sha256sum dist/RELEASE_NOTES.md | awk '{print $1}')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload staged release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    name: Verify (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: requirements-test.txt
+
+      - name: Install test dependencies
+        run: python -m pip install --require-hashes -r requirements-test.txt
+
+      - name: Run offline tests
+        run: make test PYTHON=python
 
   publish:
     name: Publish release
-    needs: verify
+    needs: [validate, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -102,17 +186,43 @@ jobs:
       group: release
       cancel-in-progress: false
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download staged release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
+          name: release-assets
+          path: dist
 
-      - name: Stage assets and generate SHA256SUMS
+      - name: Verify staged release assets
+        env:
+          EXPECTED_SUMS_SHA256: ${{ needs.validate.outputs.sums_sha256 }}
+          EXPECTED_NOTES_SHA256: ${{ needs.validate.outputs.notes_sha256 }}
         run: |
-          mkdir -p dist
-          install -m 0755 claude-update dist/claude-update
-          install -m 0755 install.sh dist/install.sh
-          (cd dist && sha256sum claude-update install.sh > SHA256SUMS)
+          set -euo pipefail
+          printf '%s  dist/SHA256SUMS\n%s  dist/RELEASE_NOTES.md\n' \
+            "$EXPECTED_SUMS_SHA256" "$EXPECTED_NOTES_SHA256" \
+            | sha256sum -c --strict -
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          dist = Path("dist")
+          got_files = sorted(p.name for p in dist.iterdir())
+          want_files = ["RELEASE_NOTES.md", "SHA256SUMS", "claude-update", "install.sh", "uninstall.sh"]
+          if got_files != want_files:
+              sys.exit(f"Unexpected files in dist/: got {got_files!r}, expected {want_files!r}")
+
+          sums_entries = sorted(
+              line.split()[1].lstrip("*")
+              for line in (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          )
+          want_sums = ["claude-update", "install.sh", "uninstall.sh"]
+          if sums_entries != want_sums:
+              sys.exit(f"Unexpected entries in SHA256SUMS: got {sums_entries!r}, expected {want_sums!r}")
+
+          if not (dist / "RELEASE_NOTES.md").read_text(encoding="utf-8").strip():
+              sys.exit("dist/RELEASE_NOTES.md is empty")
+          PY
           (cd dist && sha256sum -c --strict SHA256SUMS)
 
       - name: Publish GitHub Release
@@ -121,27 +231,96 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" \
-            dist/claude-update \
-            dist/install.sh \
-            dist/SHA256SUMS \
-            --draft \
-            --title "$TAG" \
-            --generate-notes \
-            --verify-tag
+          set -euo pipefail
+          expected="SHA256SUMS,claude-update,install.sh,uninstall.sh"
+          assets=(
+            dist/claude-update
+            dist/install.sh
+            dist/uninstall.sh
+            dist/SHA256SUMS
+          )
 
-          expected="SHA256SUMS,claude-update,install.sh"
-          uploaded=""
+          check_assets() {
+            python3 - "$1" "$expected" <<'PY'
+          import json
+          import sys
+
+          data = json.loads(sys.argv[1])
+          expected_names = sys.argv[2].split(",")
+          items = data.get("assets", [])
+          bad_state = [x.get("name") for x in items if x.get("state") != "uploaded"]
+          names = sorted(x.get("name", "") for x in items)
+          if bad_state or names != expected_names:
+              print(f"names={','.join(names)} non_uploaded={','.join(str(x) for x in bad_state)}")
+              sys.exit(1)
+          PY
+          }
+
+          view_err="$(mktemp)"
+          trap 'rm -f -- "$view_err"' EXIT
+          state="missing"
+          if view_json="$(gh release view "$TAG" --json isDraft,assets 2>"$view_err")"; then
+            state="$(python3 -c 'import json, sys; print("draft" if json.loads(sys.argv[1]).get("isDraft") else "published")' "$view_json")"
+          else
+            err_msg="$(tr -d '\r' < "$view_err" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [[ "$err_msg" != "release not found" ]]; then
+              echo "gh release view ${TAG} failed: ${err_msg}" >&2
+              exit 1
+            fi
+          fi
+
+          if [[ "$state" == "published" ]]; then
+            if ! asset_diag="$(check_assets "$view_json")"; then
+              echo "Published release ${TAG} has unexpected assets (${asset_diag}); expected '${expected}'" >&2
+              exit 1
+            fi
+            echo "Release ${TAG} is already published with all expected assets."
+            exit 0
+          fi
+
+          if [[ "$state" == "draft" ]]; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --title "$TAG" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --draft \
+              --title "$TAG" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --verify-tag
+          fi
+
+          assets_ok=0
+          asset_diag=""
           for _ in 1 2 3 4 5; do
-            if uploaded="$(gh release view "$TAG" --json assets --jq '[.assets[] | select(.state == "uploaded") | .name] | sort | join(",")')" && [[ "$uploaded" == "$expected" ]]; then
+            if draft_json="$(gh release view "$TAG" --json assets)" && asset_diag="$(check_assets "$draft_json")"; then
+              assets_ok=1
               break
             fi
             sleep 2
           done
 
-          if [[ "$uploaded" != "$expected" ]]; then
-            echo "Unexpected assets on draft release ${TAG}: got '${uploaded}', expected '${expected}'" >&2
+          if [[ "$assets_ok" -ne 1 ]]; then
+            echo "Unexpected assets on draft release ${TAG} (${asset_diag}); expected '${expected}'" >&2
             exit 1
           fi
 
-          gh release edit "$TAG" --draft=false --latest
+          published_tags="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+          is_latest="$(python3 - "$TAG" "$published_tags" <<'PY'
+          import re
+          import sys
+
+          def parse_semver(raw: str) -> tuple[int, int, int] | None:
+              m = re.match(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)\Z", raw.strip())
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+          target = parse_semver(sys.argv[1])
+          if target is None:
+              sys.exit(f"Invalid SemVer tag: {sys.argv[1]!r}")
+          existing = [
+              v for line in sys.argv[2].splitlines() if (v := parse_semver(line)) is not None
+          ]
+          print("true" if all(target >= v for v in existing) else "false")
+          PY
+          )"
+
+          gh release edit "$TAG" --tag "$TAG" --verify-tag --draft=false "--latest=${is_latest}"

@@ -62,9 +62,32 @@ class WorkflowTests(unittest.TestCase):
     def test_release_is_tag_triggered_and_ships_checksums(self) -> None:
         wf = load(WORKFLOWS / "release.yml")
         self.assertEqual(wf["on"]["push"]["tags"], ["v[0-9]+.[0-9]+.[0-9]+"])
+        self.assertEqual(sorted(wf["jobs"].keys()), ["publish", "validate", "verify"])
+        self.assertEqual(sorted(wf["jobs"]["publish"]["needs"]), ["validate", "verify"])
+        self.assertEqual(
+            wf["jobs"]["verify"]["strategy"]["matrix"]["python-version"],
+            ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
+        )
+        ci_wf = load(WORKFLOWS / "ci.yml")
+        self.assertEqual(
+            ci_wf["jobs"]["test"]["strategy"]["matrix"]["python-version"],
+            ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
+        )
         text = (WORKFLOWS / "release.yml").read_text()
-        for needle in ("claude-update", "install.sh", "SHA256SUMS", "sha256sum -c --strict"):
+        for needle in (
+            "claude-update",
+            "install.sh",
+            "uninstall.sh",
+            "SHA256SUMS",
+            "sha256sum -c --strict",
+            "--notes-file",
+        ):
             self.assertIn(needle, text)
+        self.assertNotIn("--generate-notes", text)
+        # Single staging point in release.yml.
+        self.assertEqual(
+            text.count("sha256sum claude-update install.sh uninstall.sh > SHA256SUMS"), 1
+        )
 
     def test_release_checks_version_and_changelog(self) -> None:
         text = (WORKFLOWS / "release.yml").read_text()
@@ -74,9 +97,60 @@ class WorkflowTests(unittest.TestCase):
     def test_smoke_test_runs_on_a_schedule_against_the_real_repo(self) -> None:
         wf = load(WORKFLOWS / "upstream-smoke-test.yml")
         self.assertIn("schedule", wf["on"])
+        runners = [
+            entry["runner"]
+            for entry in wf["jobs"]["smoke-test"]["strategy"]["matrix"]["include"]
+        ]
+        self.assertIn("ubuntu-latest", runners)
+        self.assertIn("ubuntu-24.04-arm", runners)
         text = (WORKFLOWS / "upstream-smoke-test.yml").read_text()
         self.assertIn("verify-upstream", text)
         self.assertIn("--download", text)
+        self.assertIn("unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME", text)
+        self.assertNotIn("echo '~~~~text'", text)
+
+        # Execute the step summary Python snippet against adversarial tildes and backticks.
+        summary_step = next(
+            s for s in wf["jobs"]["smoke-test"]["steps"] if s["name"] == "Publish step summary"
+        )
+        self.assertIn("python3 - <<'PY'", summary_step["run"])
+        py_match = re.search(r"<<'PY'\n(.*?)\nPY\s*$", summary_step["run"], re.DOTALL)
+        self.assertIsNotNone(py_match)
+        assert py_match is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            import sys
+
+            out_file = Path(tmp) / "smoke-output.txt"
+            sum_file = Path(tmp) / "summary.md"
+            out_file.write_text("ok\n~~~~~~\n```sh\nevil\n```\n", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-c", py_match.group(1)],
+                env={
+                    **os.environ,
+                    "SMOKE_OUTCOME": "success",
+                    "SMOKE_ARCH": "arm64",
+                    "SMOKE_OUTPUT": str(out_file),
+                    "GITHUB_STEP_SUMMARY": str(sum_file),
+                },
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            summary = sum_file.read_text(encoding="utf-8")
+            self.assertIn("~~~~~~~text\n", summary)
+            self.assertIn("\n~~~~~~~\n", summary)
+
+    def test_cli_is_executable(self) -> None:
+        self.assertTrue(CLI_PATH.stat().st_mode & stat.S_IXUSR)
+        if (ROOT / ".git").exists() and shutil.which("git"):
+            proc = subprocess.run(
+                ["git", "-C", str(ROOT), "ls-files", "-s", "claude-update"],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertTrue(proc.stdout.startswith("100755 "), proc.stdout)
 
     def test_no_leftovers_from_the_template(self) -> None:
         skip_dirs = {".git", "__pycache__", ".ruff_cache", ".venv", ".pytest_cache", "dist", "build"}
@@ -94,11 +168,340 @@ class WorkflowTests(unittest.TestCase):
                         f"unexpected template reference in {rel}",
                     )
 
-    def test_version_matches_changelog(self) -> None:
-        version = re.search(r'^VERSION = "([^"]+)"', CLI_PATH.read_text(), re.MULTILINE).group(1)
-        self.assertRegex(
-            (ROOT / "CHANGELOG.md").read_text(), rf"(?m)^## \[{re.escape(version)}\] - "
+    @staticmethod
+    def _newest_changelog_version(changelog_text: str) -> str:
+        import datetime
+
+        heading: str | None = None
+        for line in changelog_text.splitlines():
+            if re.match(r"^## \[", line):
+                if line.strip() == "## [Unreleased]":
+                    continue
+                heading = line
+                break
+        if heading is None:
+            raise ValueError("missing dated release section")
+        match = re.match(
+            r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\] - ([0-9]{4}-[0-9]{2}-[0-9]{2})\Z", heading
         )
+        if not match:
+            raise ValueError(f"malformed changelog heading: {heading!r}")
+        version, date_str = match.groups()
+        datetime.date.fromisoformat(date_str)
+        return version
+
+    def test_version_matches_changelog(self) -> None:
+        version_match = re.search(r'^VERSION = "([^"]+)"', CLI_PATH.read_text(), re.MULTILINE)
+        self.assertIsNotNone(version_match)
+        assert version_match is not None
+        version = version_match.group(1)
+        newest = self._newest_changelog_version((ROOT / "CHANGELOG.md").read_text())
+        self.assertEqual(newest, version)
+
+        # Adding a newer section on top without bumping VERSION must mismatch; bad dates must fail.
+        newer_top = "## [Unreleased]\n\n## [9.9.9] - 2026-12-06\n\n- x\n\n## [0.1.0] - 2026-12-05\n"
+        self.assertNotEqual(self._newest_changelog_version(newer_top), version)
+        for bad_changelog in (
+            "## [Unreleased]\n\n- pending\n",
+            f"## [{version}] - TBD\n\n- x\n",
+            f"## [{version}] - 2026-02-30\n\n- x\n",
+        ):
+            with self.subTest(bad_changelog=bad_changelog), self.assertRaises(ValueError):
+                self._newest_changelog_version(bad_changelog)
+
+    def test_release_validate_changelog_script(self) -> None:
+        import sys
+
+        wf = load(WORKFLOWS / "release.yml")
+        step = next(
+            s
+            for s in wf["jobs"]["validate"]["steps"]
+            if s["name"] == "Validate tag, ancestry, CLI version, and changelog"
+        )
+        py_match = re.search(r"<<'PY'\n(.*?)\nPY\s*$", step["run"], re.DOTALL)
+        self.assertIsNotNone(py_match)
+        assert py_match is not None
+        script = py_match.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            shutil.copy(CLI_PATH, work / "claude-update")
+            version_match = re.search(r'^VERSION = "([^"]+)"', CLI_PATH.read_text(), re.MULTILINE)
+            assert version_match is not None
+            ver = version_match.group(1)
+
+            # Valid changelog extracts notes cleanly.
+            (work / "CHANGELOG.md").write_text(
+                f"# Changelog\n\n## [Unreleased]\n\n- wip\n\n## [{ver}] - 2026-12-05\n\n### Added\n\n- Hello\n\n## [0.0.1] - 2026-01-01\n\n- Old\n",
+                encoding="utf-8",
+            )
+            notes = work / "dist/RELEASE_NOTES.md"
+            ok = subprocess.run(
+                [sys.executable, "-c", script, f"v{ver}", str(notes)],
+                cwd=work,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(notes.read_text(encoding="utf-8"), "### Added\n\n- Hello\n")
+
+            # Newer section on top, bad date, and empty release notes must all fail.
+            for label, content in (
+                (
+                    "newer_section_on_top",
+                    f"## [9.9.9] - 2026-12-06\n\n- new\n\n## [{ver}] - 2026-12-05\n\n- ok\n",
+                ),
+                ("bad_date", f"## [{ver}] - 2026-13-45\n\n- ok\n"),
+                ("empty_notes", f"## [{ver}] - 2026-12-05\n\n## [0.0.1] - 2026-01-01\n\n- old\n"),
+            ):
+                with self.subTest(case=label):
+                    (work / "CHANGELOG.md").write_text(content, encoding="utf-8")
+                    bad = subprocess.run(
+                        [sys.executable, "-c", script, f"v{ver}", str(notes)],
+                        cwd=work,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(bad.returncode, 0)
+
+    def test_release_publish_script_idempotent_and_semver_latest(self) -> None:
+        wf = load(WORKFLOWS / "release.yml")
+        step = next(
+            s for s in wf["jobs"]["publish"]["steps"] if s["name"] == "Publish GitHub Release"
+        )
+        publish_script = step["run"]
+
+        fake_gh_code = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+state_file = Path(os.environ["MOCK_GH_STATE"])
+log_file = Path(os.environ["MOCK_GH_LOG"])
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+state = json.loads(state_file.read_text(encoding="utf-8"))
+
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    if state.get("view_error"):
+        sys.stderr.write(state["view_error"] + "\\n")
+        sys.exit(1)
+    rel = state["releases"].get(tag)
+    if rel is None:
+        sys.stderr.write("release not found\\n")
+        sys.exit(1)
+    print(json.dumps(rel))
+    sys.exit(0)
+
+def collect_assets(rest):
+    out = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in {"--title", "--notes-file"}:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+if args[:2] == ["release", "create"]:
+    tag = args[2]
+    assets = collect_assets(args[3:])
+    state["releases"][tag] = {
+        "isDraft": "--draft" in args,
+        "assets": [{"name": Path(a).name, "state": "uploaded"} for a in assets],
+    }
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:2] == ["release", "upload"]:
+    tag = args[2]
+    assets = collect_assets(args[3:])
+    rel = state["releases"][tag]
+    by_name = {a["name"]: a for a in rel["assets"]}
+    for a in assets:
+        name = Path(a).name
+        by_name[name] = {"name": name, "state": "uploaded"}
+    rel["assets"] = list(by_name.values())
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:2] == ["release", "edit"]:
+    tag = args[2]
+    rel = state["releases"][tag]
+    if "--draft=false" in args:
+        rel["isDraft"] = False
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:1] == ["api"]:
+    for t in state["published_tags"]:
+        print(t)
+    sys.exit(0)
+
+sys.stderr.write(f"unexpected gh args: {args!r}\\n")
+sys.exit(2)
+"""
+
+        def run_publish(tag: str, initial_state: dict[str, Any]):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                dist = work / "dist"
+                dist.mkdir()
+                for name in ("claude-update", "install.sh", "uninstall.sh", "SHA256SUMS"):
+                    (dist / name).write_text("dummy\n", encoding="utf-8")
+                (dist / "RELEASE_NOTES.md").write_text("### Added\n- notes\n", encoding="utf-8")
+                fakebin = work / "bin"
+                fakebin.mkdir()
+                gh = fakebin / "gh"
+                gh.write_text(fake_gh_code, encoding="utf-8")
+                gh.chmod(0o755)
+                fake_sleep = fakebin / "sleep"
+                fake_sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_sleep.chmod(0o755)
+                state_file = work / "state.json"
+                log_file = work / "gh.log"
+                state_file.write_text(json.dumps(initial_state), encoding="utf-8")
+                env = {
+                    "PATH": f"{fakebin}:{os.environ['PATH']}",
+                    "GH_TOKEN": "test-token",
+                    "GH_REPO": "snaplyze/claude-desktop-fedora",
+                    "TAG": tag,
+                    "MOCK_GH_STATE": str(state_file),
+                    "MOCK_GH_LOG": str(log_file),
+                }
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", publish_script],
+                    cwd=work,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                calls = (
+                    [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+                    if log_file.exists()
+                    else []
+                )
+                return proc, calls
+
+        import json
+
+        all_assets = [
+            {"name": n, "state": "uploaded"}
+            for n in ("SHA256SUMS", "claude-update", "install.sh", "uninstall.sh")
+        ]
+
+        # 1) Fresh publish of multi-digit SemVer v0.10.0 over v0.9.0 -> --latest=true.
+        proc, calls = run_publish(
+            "v0.10.0", {"releases": {}, "published_tags": ["v0.9.0", "v99.0.0-rc1", "not-semver"]}
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(any(c[:2] == ["release", "create"] and "--notes-file" in c for c in calls))
+        self.assertEqual(
+            calls[-1],
+            ["release", "edit", "v0.10.0", "--tag", "v0.10.0", "--verify-tag", "--draft=false", "--latest=true"],
+        )
+
+        # 2) First release ever (empty published_tags) -> --latest=true.
+        proc, calls = run_publish("v0.1.0", {"releases": {}, "published_tags": []})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            calls[-1],
+            ["release", "edit", "v0.1.0", "--tag", "v0.1.0", "--verify-tag", "--draft=false", "--latest=true"],
+        )
+
+        # 3) Idempotent retry over an existing draft -> upload --clobber + edit --notes-file, NO create.
+        proc, calls = run_publish(
+            "v0.2.0",
+            {
+                "releases": {"v0.2.0": {"isDraft": True, "assets": all_assets[:2]}},
+                "published_tags": ["v0.1.0"],
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(any(c[:2] == ["release", "create"] for c in calls))
+        self.assertTrue(any(c[:2] == ["release", "upload"] and "--clobber" in c for c in calls))
+        self.assertTrue(
+            any(
+                c == ["release", "edit", "v0.2.0", "--title", "v0.2.0", "--notes-file", "dist/RELEASE_NOTES.md"]
+                for c in calls
+            ),
+            calls,
+        )
+        self.assertEqual(
+            calls[-1],
+            ["release", "edit", "v0.2.0", "--tag", "v0.2.0", "--verify-tag", "--draft=false", "--latest=true"],
+        )
+
+        # 4) Backport release v0.9.0 while v0.10.0 is already published -> --latest=false.
+        proc, calls = run_publish(
+            "v0.9.0", {"releases": {}, "published_tags": ["v0.1.0", "v0.10.0"]}
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            calls[-1],
+            ["release", "edit", "v0.9.0", "--tag", "v0.9.0", "--verify-tag", "--draft=false", "--latest=false"],
+        )
+
+        # 5) Transient gh release view API error must abort cleanly without creating a duplicate draft.
+        proc, calls = run_publish(
+            "v0.2.0",
+            {"releases": {}, "published_tags": [], "view_error": "HTTP 502: Bad Gateway"},
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("HTTP 502", proc.stderr)
+        self.assertFalse(any(c[:2] == ["release", "create"] for c in calls))
+
+        # 6) Already-published release with all assets -> exits 0 with zero mutations.
+        proc, calls = run_publish(
+            "v0.2.0",
+            {
+                "releases": {"v0.2.0": {"isDraft": False, "assets": all_assets}},
+                "published_tags": ["v0.2.0"],
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([c[:2] for c in calls], [["release", "view"]])
+
+        # 7) Already-published release missing an asset or with a starter asset -> fails loudly.
+        for bad_assets in (
+            all_assets[:2],
+            [*all_assets, {"name": "stray.bin", "state": "starter"}],
+        ):
+            proc, _ = run_publish(
+                "v0.2.0",
+                {
+                    "releases": {"v0.2.0": {"isDraft": False, "assets": bad_assets}},
+                    "published_tags": ["v0.2.0"],
+                },
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("unexpected assets", proc.stderr)
+
+        # 8) Draft with a lingering stray starter asset must NOT be promoted.
+        proc, calls = run_publish(
+            "v0.2.0",
+            {
+                "releases": {
+                    "v0.2.0": {
+                        "isDraft": True,
+                        "assets": [*all_assets, {"name": "stray.bin", "state": "starter"}],
+                    }
+                },
+                "published_tags": ["v0.1.0"],
+            },
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(any("--draft=false" in c for c in calls))
 
 
 class ShimTests(unittest.TestCase):
