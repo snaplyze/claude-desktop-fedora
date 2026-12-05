@@ -98,6 +98,161 @@ class LauncherTests(unittest.TestCase):
             self.launch("two words", XDG_CURRENT_DESKTOP="Hyprland")["args"], "[two words]"
         )
 
+    def test_nonstandard_desktop_passes_gnome_libsecret_when_secrets_active(self) -> None:
+        self.fake_tool(
+            "busctl",
+            'if [ "$*" = "--user --timeout=2 status org.freedesktop.secrets" ]; then\n'
+            '  printf "Comm=gnome-keyring-d\\nExe=/usr/bin/gnome-keyring-daemon\\n"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+        )
+        for desktop in ("umbriel", "Hyprland", "sway", "niri", "MATE", "LXQt", ""):
+            with self.subTest(desktop=desktop):
+                res = self.launch("two words", XDG_CURRENT_DESKTOP=desktop)
+                self.assertEqual(res["argc"], "2")
+                self.assertEqual(res["args"], "[--password-store=gnome-libsecret][two words]")
+
+    def test_chromium_known_desktops_skip_password_store_override(self) -> None:
+        called = self.tmp / "busctl.called"
+        self.fake_tool(
+            "busctl",
+            f'printf "%s\\n" "$*" >> "{called}"\nprintf "Comm=gnome-keyring-d\\n"\nexit 0',
+        )
+        known = (
+            "GNOME",
+            "ubuntu:GNOME",
+            "KDE",
+            "XFCE",
+            "X-Cinnamon",
+            "Unity",
+            "Pantheon",
+            "Deepin",
+            "UKUI",
+            "COSMIC",
+        )
+        for desktop in known:
+            with self.subTest(desktop=desktop):
+                res = self.launch("two words", XDG_CURRENT_DESKTOP=desktop)
+                expected = (
+                    "[--disable-features=GlobalShortcutsPortal][two words]"
+                    if "GNOME" in desktop
+                    else "[two words]"
+                )
+                self.assertEqual(res["args"], expected)
+                self.assertFalse(called.exists())
+
+    def test_nonstandard_desktop_detects_kwallet_and_skips_empty_wallet(self) -> None:
+        cases = [
+            (
+                "secrets_kwallet6_with_wallet",
+                'case "$*" in\n'
+                '  *"status org.freedesktop.secrets") printf "Comm=kwalletd6\\nExe=/usr/bin/kwalletd6\\n"; exit 0 ;;\n'
+                '  *"call org.kde.kwalletd6 /modules/kwalletd6 org.kde.KWallet wallets") echo \'as 1 "kdewallet"\'; exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                "[--password-store=kwallet6][two words]",
+            ),
+            (
+                "secrets_kwallet6_empty_wallet",
+                'case "$*" in\n'
+                '  *"status org.freedesktop.secrets") printf "Comm=kwalletd6\\nExe=/usr/bin/kwalletd6\\n"; exit 0 ;;\n'
+                '  *"call org.kde.kwalletd6 /modules/kwalletd6 org.kde.KWallet wallets") echo "as 0"; exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                "[two words]",
+            ),
+            (
+                "secrets_kwallet5_with_wallet",
+                'case "$*" in\n'
+                '  *"status org.freedesktop.secrets") printf "Comm=kwalletd5\\nExe=/usr/bin/kwalletd5\\n"; exit 0 ;;\n'
+                '  *"call org.kde.kwalletd5 /modules/kwalletd5 org.kde.KWallet wallets") echo \'as 1 "kdewallet"\'; exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                "[--password-store=kwallet5][two words]",
+            ),
+            (
+                "standalone_kwallet6_without_secrets",
+                'case "$*" in\n'
+                '  *"status org.kde.kwalletd6") exit 0 ;;\n'
+                '  *"call org.kde.kwalletd6 /modules/kwalletd6 org.kde.KWallet wallets") echo \'as 1 "kdewallet"\'; exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                "[--password-store=kwallet6][two words]",
+            ),
+            (
+                "standalone_kwallet5_without_secrets",
+                'case "$*" in\n'
+                '  *"status org.kde.kwalletd5") exit 0 ;;\n'
+                '  *"call org.kde.kwalletd5 /modules/kwalletd5 org.kde.KWallet wallets") echo \'as 1 "kdewallet"\'; exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                "[--password-store=kwallet5][two words]",
+            ),
+            (
+                "keepassxc_with_kwallet_substring_in_cmdline",
+                'case "$*" in\n'
+                '  *"status org.freedesktop.secrets") '
+                'printf "Comm=keepassxc\\nExe=/usr/bin/keepassxc\\n'
+                'CommandLine=keepassxc /home/user/kwalletd.kdbx\\n"; exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                "[--password-store=gnome-libsecret][two words]",
+            ),
+            (
+                "unknown_kwallet_suffix_uses_libsecret",
+                'case "$*" in\n'
+                '  *"status org.freedesktop.secrets") '
+                'printf "Comm=kwalletd7\\nExe=/usr/bin/kwalletd-bridge\\n"; exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                "[--password-store=gnome-libsecret][two words]",
+            ),
+            (
+                "no_keyring_running",
+                "exit 1\n",
+                "[two words]",
+            ),
+        ]
+        for label, busctl_body, expected in cases:
+            with self.subTest(case=label):
+                self.fake_tool("busctl", busctl_body)
+                res = self.launch("two words", XDG_CURRENT_DESKTOP="Hyprland")
+                self.assertEqual(res["args"], expected)
+
+    def test_user_password_store_and_opt_out_win(self) -> None:
+        called = self.tmp / "busctl.called"
+        self.fake_tool(
+            "busctl",
+            f'printf "%s\\n" "$*" >> "{called}"\nprintf "Comm=gnome-keyring-d\\n"\nexit 0',
+        )
+        self.assertEqual(
+            self.launch("--password-store=basic", "arg", XDG_CURRENT_DESKTOP="umbriel")["args"],
+            "[--password-store=basic][arg]",
+        )
+        self.assertEqual(
+            self.launch("--password-store", "kwallet6", "arg", XDG_CURRENT_DESKTOP="umbriel")[
+                "args"
+            ],
+            "[--password-store][kwallet6][arg]",
+        )
+        self.assertEqual(
+            self.launch(
+                "arg",
+                XDG_CURRENT_DESKTOP="umbriel",
+                CLAUDE_UPDATE_NO_KEYRING_FIX="1",
+            )["args"],
+            "[arg]",
+        )
+        self.assertFalse(called.exists())
+
+        # Arguments after -- are positional and must not suppress the keyring flag.
+        self.fake_tool("busctl", 'printf "Comm=gnome-keyring-d\\n"; exit 0')
+        self.assertEqual(
+            self.launch("--", "--password-store=basic", XDG_CURRENT_DESKTOP="umbriel")["args"],
+            "[--password-store=gnome-libsecret][--][--password-store=basic]",
+        )
+
     def test_shim_dir_is_first_on_path(self) -> None:
         self.assertTrue(self.launch()["PATH"].startswith(str(self.paths.shim_dir) + ":"))
 
@@ -172,6 +327,13 @@ class LauncherTests(unittest.TestCase):
         )
         self.assertEqual(proc.stdout.strip(), "ok:[a b][c]")
         self.assertTrue(Path(paths.shim_dir / "xdg-open").exists())
+
+    def test_generated_scripts_pass_sh_syntax_and_shellcheck(self) -> None:
+        for script in (self.paths.launcher, self.paths.shim_dir / "xdg-open"):
+            with self.subTest(script=script.name):
+                subprocess.run(["sh", "-n", str(script)], check=True)
+                if shutil.which("shellcheck"):
+                    subprocess.run(["shellcheck", "-S", "info", "-s", "sh", str(script)], check=True)
 
 
 if __name__ == "__main__":

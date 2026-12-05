@@ -346,6 +346,12 @@ class FakeTools:
         self.notify_returncode = 0
         self.groups_stdout = "wheel kvm\n"
         self.keyring_ok = True
+        self.keyring_locked = False
+        self.keyring_status_stdout = (
+            "Comm=gnome-keyring-d\nExe=/usr/bin/gnome-keyring-daemon\n"
+        )
+        self.kwallet_service: str | None = None
+        self.kwallet_empty = False
         self.gnome_extensions_stdout = "appindicatorsupport@rgcjonas.gmail.com\n"
 
     def __call__(self, args, **kwargs):
@@ -369,6 +375,23 @@ class FakeTools:
         elif args[:4] == ["busctl", "--user", "status", "org.freedesktop.secrets"]:
             if not self.keyring_ok:
                 code = 1
+            else:
+                stdout = self.keyring_status_stdout
+        elif args[:3] == ["busctl", "--user", "status"] and len(args) >= 4 and args[3] in {
+            "org.kde.kwalletd6",
+            "org.kde.kwalletd5",
+        }:
+            if self.kwallet_service != args[3].removeprefix("org.kde."):
+                code = 1
+        elif args[:4] == ["busctl", "--user", "get-property", "org.freedesktop.secrets"]:
+            if not self.keyring_ok:
+                code = 1
+            else:
+                stdout = "b true\n" if self.keyring_locked else "b false\n"
+        elif args[:3] == ["busctl", "--user", "call"] and len(args) >= 4 and args[3].startswith(
+            "org.kde.kwalletd"
+        ):
+            stdout = "as 0\n" if self.kwallet_empty else 'as 1 "kdewallet"\n'
         elif args[0] == "gdbus":
             stdout = "(true,)\n" if self.notify_daemon else "(false,)\n"
         elif args[0] == "systemd-run" and not self.systemd_run_ok:
