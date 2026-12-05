@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import platform
+import pwd
 import re
 import shlex
 import shutil
@@ -1480,8 +1481,18 @@ def cmd_verify_upstream(ctx: Ctx, *, download: bool) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _current_user() -> str:
+    user = os.environ.get("USER")
+    if user:
+        return user
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return str(os.getuid())
+
+
 def cowork_steps() -> list[tuple[str, list[str]]]:
-    user = os.environ.get("USER", "$USER")
+    user = _current_user()
     return [
         (
             "install QEMU, UEFI firmware and virtiofsd",

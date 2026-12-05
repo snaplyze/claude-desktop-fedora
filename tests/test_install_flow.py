@@ -609,6 +609,19 @@ class CoworkTests(CliTestCase):
         with mock.patch.object(cli.platform, "machine", return_value="aarch64"):
             self.assertEqual(self.main("cowork", "--dry-run"), 1)
 
+    def test_cowork_resolves_username_when_user_env_is_unset(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "USER"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(cli, "is_atomic", return_value=True),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            mock.patch.object(cli.Path, "exists", return_value=True),
+        ):
+            self.assertEqual(self.main("cowork"), 0)
+        text = self.out.getvalue()
+        self.assertNotIn("'$USER'", text)
+        self.assertIn("sudo usermod -aG kvm ", text)
+
 
 class SelfUpdateTests(CliTestCase):
     def serve_release(self, source: str, *, sums_ok: bool = True) -> dict[str, str]:
