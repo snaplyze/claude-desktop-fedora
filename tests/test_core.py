@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
 import io
+import shutil
 import stat
 import tarfile
 import tempfile
@@ -12,9 +14,9 @@ from pathlib import Path
 from unittest import mock
 
 if __package__:
-    from .support import build_data_tar, cli
+    from .support import ar_archive, build_data_tar, cli, default_files
 else:
-    from support import build_data_tar, cli
+    from support import ar_archive, build_data_tar, cli, default_files
 
 
 class CompareVersionsTests(unittest.TestCase):
@@ -253,6 +255,21 @@ class ExtractTests(unittest.TestCase):
         deb.write_bytes(b"<html>404</html>")
         with self.assertRaises(cli.UpdateError):
             cli.extract_ar_data_member(deb, self.tmp)
+
+
+class ArchiveFormatTests(unittest.TestCase):
+    def test_gzip_data_archive(self) -> None:
+        # Not every Debian package uses xz.
+        tmp = Path(tempfile.mkdtemp(prefix="cu-arfmt-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        data = build_data_tar(default_files("1.0.0"))
+        deb = ar_archive([("debian-binary", b"2.0\n"), ("data.tar.gz", gzip.compress(data))])
+        pkg = tmp / "p.deb"
+        pkg.write_bytes(deb)
+        member = cli.extract_ar_data_member(pkg, tmp)
+        self.assertEqual(member.name, "data.tar.gz")
+        with tarfile.open(member) as tf:
+            self.assertIn("./usr/lib/claude-desktop/claude-desktop", tf.getnames())
 
 
 class PathsTests(unittest.TestCase):

@@ -3,21 +3,45 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 if __package__:
-    from .support import CliTestCase
+    from .support import APP_SCRIPT, cli
 else:
-    from support import CliTestCase
+    from support import APP_SCRIPT, cli
 
 
-class LauncherTests(CliTestCase):
+class LauncherTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._class_tmp = Path(tempfile.mkdtemp(prefix="cu-launcher-"))
+        home = cls._class_tmp / "home"
+        home.mkdir()
+        cls.paths = cli.Paths(
+            home=home,
+            data_home=home / ".local/share",
+            config_home=home / ".config",
+            state_home=home / ".local/state",
+        )
+        cli.install_launchers(cls.paths)
+        ver = cls.paths.versions_dir / "1.0.0"
+        ver.mkdir(parents=True)
+        binary = ver / "claude-desktop"
+        binary.write_text(APP_SCRIPT)
+        binary.chmod(0o755)
+        os.symlink("versions/1.0.0", cls.paths.current)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls._class_tmp, ignore_errors=True)
+
     def setUp(self) -> None:
-        super().setUp()
-        self.repo.publish("1.0.0")
-        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        self.tmp = Path(tempfile.mkdtemp(prefix="cu-launcher-test-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.fakebin = self.tmp / "fakebin"
         self.fakebin.mkdir()
 
@@ -89,7 +113,6 @@ class LauncherTests(CliTestCase):
     def test_paths_with_spaces(self) -> None:
         spaced = self.tmp / "my home"
         spaced.mkdir()
-        from support import cli  # noqa: PLC0415
 
         paths = cli.Paths(spaced, spaced / "d", spaced / "c", spaced / "s")
         cli.install_launchers(paths)

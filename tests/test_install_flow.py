@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import tarfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,26 +12,26 @@ from unittest import mock
 if __package__:
     from .support import (
         CLI_PATH,
-        CliTestCase,
-        GpgKey,
-        ar_archive,
-        build_data_tar,
+        CliBaseTestCase,
+        MockRepo,
+        RepoTestCase,
+        cached_gpg_key,
         cli,
         default_files,
     )
 else:
     from support import (
         CLI_PATH,
-        CliTestCase,
-        GpgKey,
-        ar_archive,
-        build_data_tar,
+        CliBaseTestCase,
+        MockRepo,
+        RepoTestCase,
+        cached_gpg_key,
         cli,
         default_files,
     )
 
 
-class InstallTests(CliTestCase):
+class InstallTests(RepoTestCase):
     def test_fresh_install(self) -> None:
         self.repo.publish("1.0.0")
         self.assertEqual(self.main("install"), 0, self.err.getvalue())
@@ -195,7 +194,7 @@ class InstallTests(CliTestCase):
         self.assertFalse(self.paths.launcher.exists())
 
 
-class VerificationTests(CliTestCase):
+class VerificationTests(RepoTestCase):
     """Every link of the trust chain has to be enforced."""
 
     def assertRejected(self, message: str) -> None:
@@ -206,8 +205,7 @@ class VerificationTests(CliTestCase):
 
     def test_index_signed_by_another_key(self) -> None:
         self.repo.publish("1.0.0")
-        other = GpgKey(self.tmp, "mallory")
-        self.addCleanup(other.close)
+        other = cached_gpg_key("mallory")
         self.repo.signer = other
         self.repo.write_index()
         self.assertRejected("InRelease")
@@ -221,8 +219,7 @@ class VerificationTests(CliTestCase):
     def test_swapped_key_file(self) -> None:
         # An attacker who controls the key URL and signs with their own key.
         self.repo.publish("1.0.0")
-        other = GpgKey(self.tmp, "mallory")
-        self.addCleanup(other.close)
+        other = cached_gpg_key("mallory")
         self.repo.signer = other
         (self.repo.root / "key.asc").write_text(other.armored)
         self.repo.write_index()
@@ -233,8 +230,7 @@ class VerificationTests(CliTestCase):
         # verifies a signature by the second one, so only the pinned-primary
         # check stops this.
         self.repo.publish("1.0.0")
-        other = GpgKey(self.tmp, "mallory")
-        self.addCleanup(other.close)
+        other = cached_gpg_key("mallory")
         (self.repo.root / "key.asc").write_text(self.key.armored + other.armored)
         self.repo.signer = other
         self.repo.write_index()
@@ -294,8 +290,7 @@ class VerificationTests(CliTestCase):
     def test_detached_signed_by_another_key_is_rejected(self) -> None:
         self.repo.detached_release = True
         self.repo.publish("1.0.0")
-        other = GpgKey(self.tmp, "mallory")
-        self.addCleanup(other.close)
+        other = cached_gpg_key("mallory")
         self.repo.signer = other
         self.repo.write_index()
         self.assertRejected("Release.gpg")
@@ -303,8 +298,7 @@ class VerificationTests(CliTestCase):
     def test_detached_second_key_in_key_file_is_rejected(self) -> None:
         self.repo.detached_release = True
         self.repo.publish("1.0.0")
-        other = GpgKey(self.tmp, "mallory")
-        self.addCleanup(other.close)
+        other = cached_gpg_key("mallory")
         (self.repo.root / "key.asc").write_text(self.key.armored + other.armored)
         self.repo.signer = other
         self.repo.write_index()
@@ -336,7 +330,7 @@ class VerificationTests(CliTestCase):
         self.assertRejected("InRelease")
 
 
-class CheckAndStatusTests(CliTestCase):
+class CheckAndStatusTests(RepoTestCase):
     def test_check_exit_codes(self) -> None:
         self.repo.publish("1.0.0")
         self.main("install")
@@ -444,7 +438,7 @@ class CheckAndStatusTests(CliTestCase):
         self.assertFalse(self.paths.launcher.exists())
 
 
-class BackgroundCheckTests(CliTestCase):
+class BackgroundCheckTests(RepoTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.repo.publish("1.0.0")
@@ -559,7 +553,7 @@ class BackgroundCheckTests(CliTestCase):
         self.assertEqual(self.main("background-check"), cli.EXIT_TEMPFAIL)
 
 
-class UninstallTests(CliTestCase):
+class UninstallTests(RepoTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.repo.publish("1.0.0")
@@ -623,7 +617,7 @@ class UninstallTests(CliTestCase):
         self.assertIn("not installed", self.out.getvalue())
 
 
-class TimerAndConfigTests(CliTestCase):
+class TimerAndConfigTests(CliBaseTestCase):
     def test_timer_disable_and_enable(self) -> None:
         self.assertEqual(self.main("timer", "enable"), 0)
         self.assertTrue((self.paths.unit_dir / "claude-update.timer").exists())
@@ -633,8 +627,10 @@ class TimerAndConfigTests(CliTestCase):
 
     def test_disabled_timer_is_not_reenabled_by_install(self) -> None:
         self.main("timer", "disable")
-        self.repo.publish("1.0.0")
-        self.main("install")
+        repo = MockRepo(self.tmp, cached_gpg_key("anthropic-mock"))
+        self.addCleanup(repo.close)
+        repo.publish("1.0.0")
+        self.main("install", upstream=repo.upstream())
         self.assertFalse(self.tools.ran("systemctl", "--user", "enable"))
 
     def test_config_roundtrip_and_garbage(self) -> None:
@@ -648,7 +644,7 @@ class TimerAndConfigTests(CliTestCase):
         self.assertEqual(cli.load_config(self.paths), cli.DEFAULT_CONFIG)
 
 
-class CoworkTests(CliTestCase):
+class CoworkTests(CliBaseTestCase):
     def test_atomic_prints_instructions_and_runs_nothing(self) -> None:
         with (
             mock.patch.object(cli, "is_atomic", return_value=True),
@@ -693,7 +689,7 @@ class CoworkTests(CliTestCase):
         self.assertIn("sudo usermod -aG kvm ", text)
 
 
-class SelfUpdateTests(CliTestCase):
+class SelfUpdateTests(RepoTestCase):
     def serve_release(self, source: str, *, sums_ok: bool = True) -> dict[str, str]:
         import hashlib
 
@@ -733,10 +729,12 @@ class SelfUpdateTests(CliTestCase):
                 self.assertEqual(self.main("self-update"), 1)
 
 
-class DoctorTests(CliTestCase):
+class DoctorTests(CliBaseTestCase):
     def test_doctor_reports_without_crashing(self) -> None:
-        self.repo.publish("1.0.0")
-        self.main("install")
+        repo = MockRepo(self.tmp, cached_gpg_key("anthropic-mock"))
+        self.addCleanup(repo.close)
+        repo.publish("1.0.0")
+        self.main("install", upstream=repo.upstream())
         self.out.truncate(0)
         self.out.seek(0)
         self.assertEqual(self.main("doctor"), 0)
@@ -747,21 +745,6 @@ class DoctorTests(CliTestCase):
     def test_doctor_before_install(self) -> None:
         self.assertEqual(self.main("doctor"), 0)
         self.assertIn("warn  not installed", self.out.getvalue())
-
-
-class ArchiveFormatTests(CliTestCase):
-    def test_gzip_data_archive(self) -> None:
-        # Not every Debian package uses xz.
-        import gzip
-
-        data = build_data_tar(default_files("1.0.0"))
-        deb = ar_archive([("debian-binary", b"2.0\n"), ("data.tar.gz", gzip.compress(data))])
-        tmp = self.tmp / "p.deb"
-        tmp.write_bytes(deb)
-        member = cli.extract_ar_data_member(tmp, self.tmp)
-        self.assertEqual(member.name, "data.tar.gz")
-        with tarfile.open(member) as tf:
-            self.assertIn("./usr/lib/claude-desktop/claude-desktop", tf.getnames())
 
 
 if __name__ == "__main__":
