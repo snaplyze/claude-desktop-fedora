@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
 ### Changed
 
 - Stream `.deb` `data.tar.*` archives (including `.zst` on Python 3.14+ and via

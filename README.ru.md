@@ -165,7 +165,7 @@ claude-update verify-upstream --download
 ```json
 // claude-update status --json
 {
-  "cli_version": "0.1.0",
+  "cli_version": "0.2.0",
   "installed": "18.35363.2",
   "app_path": "/home/user/.local/share/claude-desktop-fedora/versions/18.35363.2",
   "launcher": "/home/user/.local/bin/claude-desktop",
