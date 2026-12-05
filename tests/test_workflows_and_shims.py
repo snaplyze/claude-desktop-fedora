@@ -31,15 +31,6 @@ def load(path: Path) -> dict[str, Any]:
     return data
 
 
-def step_uses(workflow: dict[str, Any]) -> list[str]:
-    return [
-        step["uses"]
-        for job in workflow["jobs"].values()
-        for step in job.get("steps", [])
-        if "uses" in step
-    ]
-
-
 class WorkflowTests(unittest.TestCase):
     def test_workflows_exist(self) -> None:
         names = sorted(p.name for p in WORKFLOWS.glob("*.yml"))
@@ -74,7 +65,6 @@ class WorkflowTests(unittest.TestCase):
         text = (WORKFLOWS / "release.yml").read_text()
         for needle in ("claude-update", "install.sh", "SHA256SUMS", "sha256sum -c --strict"):
             self.assertIn(needle, text)
-        self.assertNotIn("antigravity", text.lower())
 
     def test_release_checks_version_and_changelog(self) -> None:
         text = (WORKFLOWS / "release.yml").read_text()

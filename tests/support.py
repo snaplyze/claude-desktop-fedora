@@ -26,10 +26,15 @@ ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = ROOT / "claude-update"
 
 APP_SCRIPT = """#!/bin/sh
-echo "args=$*"
-echo "GTK_THEME=${GTK_THEME:-}"
-echo "CHROME_DESKTOP=${CHROME_DESKTOP:-}"
-echo "PATH=$PATH"
+printf 'argc=%d\\n' "$#"
+printf 'args='
+for a in "$@"; do
+    printf '[%s]' "$a"
+done
+printf '\\n'
+printf 'GTK_THEME=%s\\n' "${GTK_THEME:-}"
+printf 'CHROME_DESKTOP=%s\\n' "${CHROME_DESKTOP:-}"
+printf 'PATH=%s\\n' "$PATH"
 """
 
 
@@ -197,7 +202,9 @@ class MockRepo:
         self.publish_gz = False
         self.tamper_packages_gz = False
         self.requested_paths: list[str] = []
+        self.status_overrides: dict[str, int] = {}
         requested = self.requested_paths
+        overrides = self.status_overrides
 
         class RecordingHandler(_QuietHandler):
             protocol_version = "HTTP/1.1"
@@ -205,6 +212,11 @@ class MockRepo:
 
             def do_GET(self) -> None:  # noqa: N802
                 requested.append(self.path)
+                if self.path in overrides:
+                    self.send_response(overrides[self.path])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 super().do_GET()
 
         class QuietRepoServer(ThreadingHTTPServer):
@@ -252,7 +264,11 @@ class MockRepo:
         filename = f"pool/main/c/claude-desktop/claude-desktop_{version}_{self.arch}.deb"
         path = self.root / filename
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(deb + (b"x" if tamper_deb else b""))
+        if tamper_deb:
+            # Same size, different content: only the checksum can catch this.
+            path.write_bytes(deb[:-1] + bytes([deb[-1] ^ 0xFF]))
+        else:
+            path.write_bytes(deb)
         entry = {
             "Package": "claude-desktop",
             "Version": version,
@@ -261,10 +277,6 @@ class MockRepo:
             "Size": str(len(deb)),
             "SHA256": hashlib.sha256(deb).hexdigest(),
         }
-        if tamper_deb:
-            # Same size, different content: only the checksum can catch this.
-            path.write_bytes(deb[:-1] + bytes([deb[-1] ^ 0xFF]))
-            entry["Size"] = str(len(deb))
         if replace:
             self.entries = [e for e in self.entries if e["Version"] != version]
         self.entries.append(entry)
@@ -325,10 +337,16 @@ class FakeTools:
         self.real = cli.run_command
         self.calls: list[list[str]] = []
         self.timer_active = True
+        self.systemd_available = True
+        self.timer_enable_ok = True
         self.notify_daemon = True
+        self.busctl_missing = False
         self.systemd_run_ok = True
         self.notify_stdout = ""
         self.notify_returncode = 0
+        self.groups_stdout = "wheel kvm\n"
+        self.keyring_ok = True
+        self.gnome_extensions_stdout = "appindicatorsupport@rgcjonas.gmail.com\n"
 
     def __call__(self, args, **kwargs):
         args = list(args)
@@ -337,19 +355,31 @@ class FakeTools:
         self.calls.append(args)
         code = 0
         stdout = ""
-        if args[:3] == ["systemctl", "--user", "is-active"] and not self.timer_active:
-            code = 3
-        elif args[:4] == ["busctl", "--user", "status", "org.freedesktop.Notifications"] and (
-            not self.notify_daemon
-        ):
+        if (
+            args[:3] == ["systemctl", "--user", "show-environment"] and not self.systemd_available
+        ) or (args[:3] == ["systemctl", "--user", "enable"] and not self.timer_enable_ok):
             code = 1
-        elif args[0] == "gdbus" and not self.notify_daemon:
-            stdout = "(false,)\n"
+        elif args[:3] == ["systemctl", "--user", "is-active"] and not self.timer_active:
+            code = 3
+        elif args[:4] == ["busctl", "--user", "status", "org.freedesktop.Notifications"]:
+            if self.busctl_missing:
+                code = 127
+            elif not self.notify_daemon:
+                code = 1
+        elif args[:4] == ["busctl", "--user", "status", "org.freedesktop.secrets"]:
+            if not self.keyring_ok:
+                code = 1
+        elif args[0] == "gdbus":
+            stdout = "(true,)\n" if self.notify_daemon else "(false,)\n"
         elif args[0] == "systemd-run" and not self.systemd_run_ok:
             code = 1
         elif args[0] == "notify-send":
             code = self.notify_returncode
             stdout = self.notify_stdout
+        elif args == ["id", "-nG"]:
+            stdout = self.groups_stdout
+        elif args[:2] == ["gnome-extensions", "list"]:
+            stdout = self.gnome_extensions_stdout
         elif args[0] == "update-desktop-database" and len(args) > 1 and Path(args[1]).is_dir():
             (Path(args[1]) / "mimeinfo.cache").touch()
         elif args[0] == "update-mime-database" and len(args) > 1 and Path(args[1]).is_dir():
@@ -381,6 +411,7 @@ class CliBaseTestCase(unittest.TestCase):
         for patcher in (
             mock.patch.object(cli, "run_command", self.tools),
             mock.patch.object(cli.os, "geteuid", return_value=1000),
+            mock.patch.object(cli, "check_free_space"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -399,9 +430,6 @@ class CliBaseTestCase(unittest.TestCase):
             err=self.err,
         )
 
-    def ctx(self, upstream=None):
-        return cli.Ctx(self.paths, upstream or self._default_upstream(), self.out, self.err)
-
 
 class RepoTestCase(CliBaseTestCase):
     """CliBaseTestCase plus a local mock signed APT repository."""
@@ -414,6 +442,3 @@ class RepoTestCase(CliBaseTestCase):
 
     def _default_upstream(self):
         return self.repo.upstream()
-
-
-CliTestCase = RepoTestCase

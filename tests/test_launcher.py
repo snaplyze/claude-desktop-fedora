@@ -51,7 +51,8 @@ class LauncherTests(unittest.TestCase):
         path.chmod(0o755)
 
     def launch(self, *args: str, **env: str) -> dict[str, str]:
-        full_env = {"PATH": f"{self.fakebin}:/usr/bin:/bin", "HOME": str(self.paths.home)}
+        # Keep PATH restricted to fakebin so host /usr/bin/gsettings never leaks in.
+        full_env = {"PATH": str(self.fakebin), "HOME": str(self.paths.home)}
         full_env.update(env)
         proc = subprocess.run(
             [str(self.paths.launcher), *args],
@@ -63,8 +64,9 @@ class LauncherTests(unittest.TestCase):
         return dict(line.partition("=")[::2] for line in proc.stdout.splitlines())
 
     def test_arguments_are_passed_through(self) -> None:
-        result = self.launch("claude://login?x=1", "two words")
-        self.assertEqual(result["args"], "claude://login?x=1 two words")
+        result = self.launch("claude://login?x=1", "two words", "a   b")
+        self.assertEqual(result["argc"], "3")
+        self.assertEqual(result["args"], "[claude://login?x=1][two words][a   b]")
 
     def test_dark_gnome_gets_a_dark_gtk_theme(self) -> None:
         self.fake_tool("gsettings", "echo \"'prefer-dark'\"")
@@ -88,13 +90,12 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.launch(CLAUDE_UPDATE_NO_DARK_FIX="1")["GTK_THEME"], "")
 
     def test_gnome_skips_the_global_shortcut_request(self) -> None:
-        self.assertIn(
-            "--disable-features=GlobalShortcutsPortal",
-            self.launch(XDG_CURRENT_DESKTOP="GNOME")["args"],
-        )
-        self.assertNotIn("GlobalShortcutsPortal", self.launch(XDG_CURRENT_DESKTOP="KDE")["args"])
-        self.assertNotIn(
-            "GlobalShortcutsPortal", self.launch(XDG_CURRENT_DESKTOP="Hyprland")["args"]
+        gnome = self.launch("two words", XDG_CURRENT_DESKTOP="GNOME")
+        self.assertEqual(gnome["argc"], "2")
+        self.assertEqual(gnome["args"], "[--disable-features=GlobalShortcutsPortal][two words]")
+        self.assertEqual(self.launch("two words", XDG_CURRENT_DESKTOP="KDE")["args"], "[two words]")
+        self.assertEqual(
+            self.launch("two words", XDG_CURRENT_DESKTOP="Hyprland")["args"], "[two words]"
         )
 
     def test_shim_dir_is_first_on_path(self) -> None:
@@ -157,15 +158,19 @@ class LauncherTests(unittest.TestCase):
         (paths.current).parent.mkdir(parents=True, exist_ok=True)
         real = paths.app_root / "versions" / "x"
         real.mkdir(parents=True)
-        (real / "claude-desktop").write_text("#!/bin/sh\necho ok:$*\n")
+        (real / "claude-desktop").write_text(
+            "#!/bin/sh\nprintf 'ok:'\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done\nprintf '\\n'\n"
+        )
         (real / "claude-desktop").chmod(0o755)
         os.symlink("versions/x", paths.current)
         proc = subprocess.run(
-            [str(paths.launcher), "a b"],
-            env={"PATH": "/usr/bin:/bin", "HOME": str(spaced)},
-            text=True, capture_output=True, check=True,
-        )  # fmt: skip
-        self.assertEqual(proc.stdout.strip(), "ok:a b")
+            [str(paths.launcher), "a b", "c"],
+            env={"PATH": str(self.fakebin), "HOME": str(spaced)},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "ok:[a b][c]")
         self.assertTrue(Path(paths.shim_dir / "xdg-open").exists())
 
 

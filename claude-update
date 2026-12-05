@@ -53,10 +53,10 @@ APT_BASE_URL = "https://downloads.claude.ai/claude-desktop/apt/stable"
 KEY_URL = "https://downloads.claude.ai/claude-desktop/key.asc"
 KEY_FINGERPRINT = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
 
-VERSION_RE = re.compile(r"^[0-9][A-Za-z0-9.+~:-]{0,63}$")
-FILENAME_RE = re.compile(r"^pool/main/c/claude-desktop/[A-Za-z0-9._+~%-]+\.deb$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-RELEASE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+VERSION_RE = re.compile(r"^[0-9][A-Za-z0-9.+~:-]{0,63}\Z")
+FILENAME_RE = re.compile(r"^pool/main/c/claude-desktop/[A-Za-z0-9._+~%-]+\.deb\Z")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+RELEASE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 CLI_VERSION_RE = re.compile(r'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
 
 MAX_TEXT_BYTES = 16 * 1024 * 1024

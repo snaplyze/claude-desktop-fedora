@@ -121,6 +121,12 @@ class ParseTests(unittest.TestCase):
                 cli.parse_packages(self.stanza("1.0", Size=str(cli.MAX_DEB_BYTES + 1))), "amd64"
             )
 
+    def test_regexes_reject_trailing_newline(self) -> None:
+        self.assertIsNone(cli.VERSION_RE.match("1.0.0\n"))
+        self.assertIsNone(cli.FILENAME_RE.match("pool/main/c/claude-desktop/x.deb\n"))
+        self.assertIsNone(cli.SHA256_RE.match("a" * 64 + "\n"))
+        self.assertIsNone(cli.RELEASE_REPO_RE.match("owner/repo\n"))
+
     def test_unicode_digits_do_not_crash_parsers(self) -> None:
         # Unicode superscript '²' and >4300-digit strings must never raise ValueError.
         huge = "9" * 5000
@@ -680,6 +686,94 @@ class HttpTests(unittest.TestCase):
                 )
             self.assertLess(time.monotonic() - t0, 1.5)
 
+    def test_file_scheme_and_max_bytes_with_and_without_content_length(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        class SizeHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                payload = b"X" * 2048
+                self.send_response(200)
+                if self.path == "/sized":
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    try:
+                        for i in range(0, len(payload), 256):
+                            chunk = payload[i : i + 256]
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+        base = self._start_server(SizeHandler)
+        with tempfile.TemporaryDirectory() as tmp:
+            # file:// scheme is always rejected as UpdateError (even with allow_insecure).
+            with self.assertRaises(cli.UpdateError) as cm_file:
+                cli.http_get("file:///etc/passwd", Path(tmp) / "f", max_bytes=1024, allow_insecure=True)
+            self.assertNotIsInstance(cm_file.exception, cli.NetworkError)
+
+            # Oversized response WITH Content-Length is rejected BEFORE opening dest.
+            dest_sized = Path(tmp) / "no-such-dir" / "sized"
+            with self.assertRaisesRegex(cli.UpdateError, "larger than") as cm_sized:
+                cli.http_get(f"{base}/sized", dest_sized, max_bytes=512, allow_insecure=True)
+            self.assertNotIsInstance(cm_sized.exception, cli.NetworkError)
+            self.assertFalse(dest_sized.exists())
+
+            # Oversized chunked response WITHOUT Content-Length aborts during read and cleans up.
+            dest_chunked = Path(tmp) / "chunked"
+            with self.assertRaisesRegex(cli.UpdateError, "larger than") as cm_chunked:
+                cli.http_get(f"{base}/chunked", dest_chunked, max_bytes=512, allow_insecure=True)
+            self.assertNotIsInstance(cm_chunked.exception, cli.NetworkError)
+            self.assertFalse(dest_chunked.exists())
+
+
+class GpgSignatureTests(unittest.TestCase):
+    def test_expired_revoked_and_mismatched_key_signatures_are_rejected(self) -> None:
+        import subprocess
+
+        fp = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+        keyid = fp[-16:]
+        other_keyid = "0123456789ABCDEF"
+        # Sanity: matching GOODSIG + VALIDSIG passes.
+        good_out = (
+            f"[GNUPG:] GOODSIG {keyid} Anthropic\n"
+            f"[GNUPG:] VALIDSIG {fp} 2026-01-01 0 0 4 0 1 8 00 {fp}\n"
+        )
+        cli._check_gpg_signature(subprocess.CompletedProcess(["gpg"], 0, good_out, ""), fp, "InRelease")
+
+        cases = [
+            (
+                "EXPKEYSIG",
+                f"[GNUPG:] EXPKEYSIG {keyid} Anthropic\n"
+                f"[GNUPG:] VALIDSIG {fp} 2026-01-01 0 0 4 0 1 8 00 {fp}\n",
+            ),
+            (
+                "REVKEYSIG",
+                f"[GNUPG:] REVKEYSIG {keyid} Anthropic\n"
+                f"[GNUPG:] VALIDSIG {fp} 2026-01-01 0 0 4 0 1 8 00 {fp}\n",
+            ),
+            (
+                "mismatched_goodsig_and_validsig",
+                f"[GNUPG:] GOODSIG {other_keyid} Mallory\n"
+                f"[GNUPG:] VALIDSIG {fp} 2026-01-01 0 0 4 0 1 8 00 {fp}\n",
+            ),
+        ]
+        for label, stdout in cases:
+            with self.subTest(case=label), self.assertRaises(cli.UpdateError):
+                cli._check_gpg_signature(
+                    subprocess.CompletedProcess(["gpg"], 0, stdout, ""), fp, "InRelease"
+                )
+
 
 class ExtractTests(unittest.TestCase):
     """Unpacking must stay inside the destination whatever the archive says."""
@@ -980,6 +1074,78 @@ class SystemdQuoteTests(unittest.TestCase):
                 cli.swap_symlink(link, "versions/1.0.0")
             self.assertFalse((Path(tmp) / ".current.new").exists())
             self.assertFalse((Path(tmp) / ".current.new").is_symlink())
+
+
+class HelperTests(unittest.TestCase):
+    def test_validate_layout_checks_executable_and_desktop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(cli.UpdateError, "claude-desktop"):
+                cli.validate_layout(root)
+
+            binary = root / cli.APP_SUBDIR / "claude-desktop"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"#!/bin/sh\n")
+            binary.chmod(0o644)
+            with self.assertRaisesRegex(cli.UpdateError, "claude-desktop"):
+                cli.validate_layout(root)
+
+            binary.chmod(0o755)
+            with self.assertRaisesRegex(cli.UpdateError, r"\.desktop"):
+                cli.validate_layout(root)
+
+            desktop = root / "usr/share/applications" / f"{cli.APP_ID}.desktop"
+            desktop.parent.mkdir(parents=True)
+            desktop.write_text("[Desktop Entry]\n")
+            cli.validate_layout(root)
+
+    def test_locked_blocks_reentrant_acquisition_and_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            paths = cli.Paths(home, home / "d", home / "c", home / "s")
+            with (
+                cli.locked(paths),
+                self.assertRaisesRegex(cli.UpdateError, "already running"),
+                cli.locked(paths),
+            ):
+                pass
+            with cli.locked(paths):
+                self.assertTrue((paths.state_dir / "lock").is_file())
+
+    def test_deb_arch_mapping_and_unsupported(self) -> None:
+        for machine, expected in (("x86_64", "amd64"), ("aarch64", "arm64"), ("arm64", "arm64")):
+            with self.subTest(machine=machine), mock.patch.object(cli.platform, "machine", return_value=machine):
+                self.assertEqual(cli.deb_arch(), expected)
+        with mock.patch.object(cli.platform, "machine", return_value="riscv64"), self.assertRaises(
+            cli.UpdateError
+        ):
+            cli.deb_arch()
+
+    def test_run_command_missing_binary_and_timeout(self) -> None:
+        import sys
+
+        missing = cli.run_command(["definitely-no-such-binary-claude-update-test"])
+        self.assertEqual(missing.returncode, 127)
+        timed_out = cli.run_command([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1)
+        self.assertEqual(timed_out.returncode, 124)
+
+    def test_check_free_space_enforces_minimum_and_walks_up_missing_parents(self) -> None:
+        from collections import namedtuple
+
+        Usage = namedtuple("usage", "total used free")
+        with tempfile.TemporaryDirectory() as tmp:
+            deep = Path(tmp) / "missing" / "leaf"
+            with mock.patch.object(
+                cli.shutil, "disk_usage", return_value=Usage(10**10, 0, cli.MIN_FREE_BYTES)
+            ):
+                cli.check_free_space(deep)
+            with (
+                mock.patch.object(
+                    cli.shutil, "disk_usage", return_value=Usage(10**10, 0, cli.MIN_FREE_BYTES - 1)
+                ),
+                self.assertRaisesRegex(cli.UpdateError, "not enough free space"),
+            ):
+                cli.check_free_space(deep)
 
 
 if __name__ == "__main__":
