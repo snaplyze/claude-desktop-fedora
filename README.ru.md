@@ -95,8 +95,8 @@ flowchart LR
 
 - **Закреплённый первичный ключ:** `31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE` (`Anthropic Claude Code Release Signing <security@anthropic.com>`). Переопределить его флагами или переменными окружения невозможно.
 - **Строгий транспорт и защита от повтора:** только HTTPS (редиректы на не-HTTPS отклоняются), проверка срока действия `Valid-Until` и запрет отката версии без `--force`.
-- **Файлы пакета без модификаций:** переписываются только пути `Exec=` в `.desktop`-файле и D-Bus-сервисе поискового провайдера GNOME — так, чтобы они вели в `~/.local/share/claude-desktop-fedora/current`.
-- **Проверенные самообновления:** `install.sh` и `claude-update self-update` сверяют `SHA256SUMS` из GitHub Releases перед установкой или запуском обновлённого CLI.
+- **Файлы пакета без модификаций:** в `.desktop`-файле `Exec=` (и `TryExec=`, если есть) переписываются на лаунчер `~/.local/bin/claude-desktop`, а путь `Exec=` в D-Bus-сервисе поискового провайдера GNOME — на `~/.local/share/claude-desktop-fedora/current`.
+- **Проверенные самообновления:** `install.sh` и `claude-update self-update` сверяют `SHA256SUMS` из GitHub Releases по HTTPS перед установкой или заменой CLI.
 
 <details>
 <summary>Ручная проверка репозитория Anthropic и раскладка файлов</summary>
@@ -107,7 +107,7 @@ flowchart LR
 claude-update verify-upstream --download
 ```
 
-Все файлы установки находятся в домашнем каталоге и фиксируются в `manifest.json`:
+Все файлы установки находятся в домашнем каталоге; файлы интеграции рабочего стола и лаунчер фиксируются в `manifest.json`:
 
 | Путь | Назначение |
 | --- | --- |
@@ -138,11 +138,11 @@ claude-update verify-upstream --download
 | `claude-update status [--json]` | Версия CLI, путь к приложению, активные PID, статус таймера и конфига |
 | `claude-update doctor` | Проверить `PATH`, keyring, трей, требования Cowork и подсказать исправления |
 | `claude-update timer [enable\|disable\|status]` | Управление ежедневным пользовательским таймером systemd |
-| `claude-update config [--auto-update on\|off]` | Просмотр настроек или включение автоматической установки обновлений |
+| `claude-update config [--auto-update on\|off]` | Просмотр настроек или включение/отключение автоматической установки обновлений |
 | `claude-update cowork [--dry-run] [-y]` | Настройка зависимостей Cowork VM (`qemu-system-x86-core`, `edk2-ovmf`, `virtiofsd`, группа `kvm`) |
 | `claude-update self-update` | Обновить сам `claude-update` из GitHub Releases (с проверкой `SHA256SUMS`) |
 | `claude-update verify-upstream [--download]` | Проверить подписанный индекс Anthropic (и раскладку `.deb` с `--download`) |
-| `claude-update uninstall` | Удалить установленные файлы (`--self` удалит и `claude-update`; `--dry-run`, `-y`) |
+| `claude-update uninstall` | Удалить установленные файлы (`--self` / `--purge` удалит и `claude-update`; `--dry-run`, `-y`) |
 
 <details>
 <summary>Коды возврата, формат JSON и переменные окружения</summary>
@@ -181,8 +181,8 @@ claude-update verify-upstream --download
 | Переменная | Назначение |
 | --- | --- |
 | `CLAUDE_UPDATE_NO_DARK_FIX=1` | Отключить автоматическую подсказку `GTK_THEME=Adwaita:dark` в лаунчере |
-| `CLAUDE_UPDATE_RELEASE_REPO` | Переопределить `owner/repo` для `install.sh` и `self-update` |
-| `CLAUDE_UPDATE_RELEASE_BASE_URL` | Переопределить базовый HTTPS URL для `install.sh` и `self-update` |
+| `CLAUDE_UPDATE_RELEASE_REPO` | Переопределить `owner/repo` для `install.sh`, `uninstall.sh` и `self-update` |
+| `CLAUDE_UPDATE_RELEASE_BASE_URL` | Переопределить базовый HTTPS URL для `install.sh`, `uninstall.sh` и `self-update` |
 
 </details>
 
@@ -235,7 +235,7 @@ claude-update uninstall --self
 ```
 
 > [!IMPORTANT]
-> Удаляются **только** пути, записанные в `manifest.json` внутри `$HOME`, а при запущенном Claude Desktop удаление безопасно прерывается. Вход в аккаунт Anthropic и чаты в `~/.config/Claude` всегда сохраняются.
+> Удаление затрагивает файлы интеграции и лаунчер из `manifest.json` внутри `$HOME`, собственные каталоги установщика (`~/.local/share/claude-desktop-fedora`, `~/.config/claude-update`, `~/.local/state/claude-update`), юниты таймера `claude-update.{service,timer}` (а с `--self`/`--purge` — также `~/.local/bin/claude-update`) и безопасно прерывается при запущенном Claude Desktop. Вход в аккаунт Anthropic и чаты в `~/.config/Claude` всегда сохраняются.
 
 ---
 
