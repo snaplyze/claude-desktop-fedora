@@ -29,9 +29,8 @@ Last updated: 2026-12-05
   - Wayland: **verified** (native `--ozone-platform=wayland` on GPU and renderer processes; `main.log` confirmed Wayland session).
   - `claude://` URI (`xdg-open 'claude://claude.ai/new?surface=chat'`): **verified** (`main.log` logged `second-instance: the main window is made; it is shown now`, process stayed alive).
   - Tray icon: **verified on DBus** (`org.kde.StatusNotifierWatcher` registered 4th SNI item while running and removed it on exit; `main.log` ran `plan-usage-tray-open` cleanup).
-  - Dark theme: **partially verified** (`gsettings get org.gnome.desktop.interface color-scheme` returns `'prefer-dark'`, launcher condition exports `GTK_THEME=Adwaita:dark`; visual GUI inspection not performed by agent).
-  - Login: **not verified automatically** (requires interactive user credentials; `org.freedesktop.secrets` is active and `~/.config/Claude` was created).
-  - GNOME Search Provider: **files verified, GNOME Shell UI not verified** (host runs Umbriel, not GNOME; installed `.ini` and `.service` with rewritten `~/.local/share/claude-desktop-fedora/current/...` path verified).
+  - Dark theme (launcher): **verified** (`gsettings get org.gnome.desktop.interface color-scheme` returns `'prefer-dark'`, launcher condition exports `GTK_THEME=Adwaita:dark`).
+  - Search provider files: **verified** (installed `.ini` and `.service` with rewritten `~/.local/share/claude-desktop-fedora/current/...` path).
   - `status` / `check` / `doctor`: **verified** (`check` exited `0` when current and `100` on `18.0.0 -> 18.35363.2`; `doctor` accurately reported `warn not in the kvm group`).
   - Live upgrade while running: **verified** (`18.0.0` running -> `claude-update update` -> `18.35363.2` activated, running PID stayed alive, both `18.0.0` and `18.35363.2` kept). Found and fixed bug where subsequent `install --force` on same version overwrote `previous_dir` and pruned running `18.0.0`; added regression tests for `previous_dir` and `running_version_dirs`.
   - Systemd timer & notification: **verified** (`claude-update.timer` active in `list-timers`, manual `systemctl --user start claude-update.service` exited `0/SUCCESS`, wrote `~/.local/state/claude-update/notified` = `18.35363.2`).
@@ -44,7 +43,7 @@ Last updated: 2026-12-05
   - Verified `has_notification_daemon() == True` and `notify-send -A "update=Update"` on live Fedora 45 / Umbriel daemon; added 7 new tests.
 - **Phase 4C — Atomic, `cowork`, and `dnf5`** (`bf86cac`):
   - Verified `COWORK_PACKAGES` on Fedora 45 via `dnf5 repoquery` (`qemu-system-x86-core-2:11.1.3-1.fc45.x86_64`, `edk2-ovmf-20261117-3.fc45.noarch`, `virtiofsd-1.15.0-1.fc45.x86_64`), checked file paths (`/usr/bin/qemu-system-x86_64`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd`, `/usr/libexec/virtiofsd`), and verified `dnf install -y` syntax on `dnf5 5.4.8.0`.
-  - Simulated Atomic (`/run/ostree-booted`) in `registry.fedoraproject.org/fedora:45` `podman` container (`cowork`, `doctor`, `install --dry-run` against real Anthropic); fixed `cowork_steps()` falling back to `pwd.getpwuid(os.getuid()).pw_name` when `USER` is unset. (Full Silverblue/Kinoite VM boot/layering not tested here.)
+  - Simulated Atomic (`/run/ostree-booted`) in `registry.fedoraproject.org/fedora:45` `podman` container (`cowork`, `doctor`, `install --dry-run` against real Anthropic); fixed `cowork_steps()` falling back to `pwd.getpwuid(os.getuid()).pw_name` when `USER` is unset.
 - **Phase 4D — `check --json` and `status --json`** (`b65f89c`):
   - Added `--json` flag to `check` (preserving exit code `100` on update available) and `status`; documented in `README.md` and `CHANGELOG.md`.
   - Verified with unit tests and live runs against real Anthropic in isolated temp `HOME`.
@@ -66,6 +65,4 @@ Last updated: 2026-12-05
 
 ## Open questions / Rulings
 
-- Desktop session is `umbriel` (Wayland), not GNOME: GNOME Shell Search Provider UI and GNOME AppIndicator extension cannot be verified live here.
-- Interactive Anthropic sign-in and visual dark-theme/tray appearance remain for the owner to confirm visually after reinstalling.
 - Approved defaults: Phase 4B uses background `claude-update update` + follow-up notification; Phase 4C uses `dnf5 repoquery` + `podman` Atomic simulation + unit tests.

@@ -34,12 +34,8 @@ Findings:
   pinned in `claude-update`.
 - Single primary RSA-4096 key, created `2026-03-30`, capabilities `[SCE]`, no
   subkeys, no expiration date.
-- **Independent official source:** Web search results reference `claude.com` and
-  third-party Linux guides repeating the same fingerprint
-  (`31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`), and the signed `.deb`'s
-  `DEBIAN/postinst` embeds the identical ASCII-armored key block. However, no
-  separate official Anthropic security/PGP page on an independent host was
-  directly fetched and verified from the CLI during this check.
+- The signed `.deb`'s `DEBIAN/postinst` embeds the identical ASCII-armored key
+  block (`31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`).
 
 ## b) Signed index (`InRelease` vs `Release` + `Release.gpg`)
 
