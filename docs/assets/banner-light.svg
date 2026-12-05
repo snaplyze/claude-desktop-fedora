@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Claude Desktop for Fedora — User-local verified installer and updater">
+  <defs>
+    <linearGradient id="bg-light" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCFBF8"/>
+      <stop offset="55%" stop-color="#F6F8FC"/>
+      <stop offset="100%" stop-color="#F2F6FC"/>
+    </linearGradient>
+
+    <radialGradient id="glow-warm-l" cx="15%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#D97757" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#D97757" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#D97757" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="glow-cool-l" cx="88%" cy="78%" r="52%">
+      <stop offset="0%" stop-color="#3C6EB4" stop-opacity="0.15"/>
+      <stop offset="55%" stop-color="#51A2DA" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#3C6EB4" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="accent-line-l" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97757"/>
+      <stop offset="55%" stop-color="#7B6EA8"/>
+      <stop offset="100%" stop-color="#3C6EB4"/>
+    </linearGradient>
+
+    <linearGradient id="emblem-stroke-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D97757"/>
+      <stop offset="100%" stop-color="#3C6EB4"/>
+    </linearGradient>
+
+    <linearGradient id="emblem-bg-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F3F6FB"/>
+    </linearGradient>
+
+    <linearGradient id="title-accent-l" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3465A8"/>
+      <stop offset="100%" stop-color="#275392"/>
+    </linearGradient>
+
+    <pattern id="grid-light" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1E293B" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+
+    <clipPath id="frame-clip-l">
+      <rect x="1" y="1" width="1198" height="318" rx="18"/>
+    </clipPath>
+
+    <clipPath id="term-clip-l">
+      <rect x="682" y="36" width="466" height="248" rx="13"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frame-clip-l)">
+    <!-- Base canvas + grid + ambient glows -->
+    <rect x="0" y="0" width="1200" height="320" fill="url(#bg-light)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#grid-light)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glow-warm-l)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glow-cool-l)"/>
+
+    <!-- Subtle top accent bar -->
+    <rect x="0" y="0" width="1200" height="3" fill="url(#accent-line-l)" opacity="0.9"/>
+
+    <!-- Left emblem (original geometric shield + 8-ray spark) -->
+    <g transform="translate(52, 42)">
+      <rect x="0" y="0" width="52" height="52" rx="13" fill="url(#emblem-bg-l)" stroke="url(#emblem-stroke-l)" stroke-width="1.5"/>
+      <polygon points="26,8 41,16.5 41,35.5 26,44 11,35.5 11,16.5" fill="none" stroke="#3C6EB4" stroke-opacity="0.45" stroke-width="1.35"/>
+      <g stroke="#C65D3B" stroke-linecap="round" stroke-width="2.1">
+        <line x1="26" y1="15.5" x2="26" y2="21"/>
+        <line x1="26" y1="31" x2="26" y2="36.5"/>
+        <line x1="15.5" y1="26" x2="21" y2="26"/>
+        <line x1="31" y1="26" x2="36.5" y2="26"/>
+        <line x1="18.8" y1="18.8" x2="22.4" y2="22.4"/>
+        <line x1="29.6" y1="29.6" x2="33.2" y2="33.2"/>
+        <line x1="33.2" y1="18.8" x2="29.6" y2="22.4"/>
+        <line x1="22.4" y1="29.6" x2="18.8" y2="33.2"/>
+      </g>
+      <circle cx="26" cy="26" r="2.7" fill="#1F2937"/>
+    </g>
+
+    <!-- Eyebrow badge & repo slug -->
+    <g transform="translate(118, 44)">
+      <rect x="0" y="0" width="286" height="24" rx="12" fill="#D97757" fill-opacity="0.11" stroke="#C65D3B" stroke-opacity="0.35" stroke-width="1"/>
+      <circle cx="14" cy="12" r="3.2" fill="#C65D3B"/>
+      <text x="25" y="15.8" fill="#A24729" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="1.05">UNOFFICIAL · USER-LOCAL · ZERO ROOT</text>
+      <text x="2" y="44" fill="#64748B" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12" font-weight="500">snaplyze/claude-desktop-fedora</text>
+    </g>
+
+    <!-- Hero Title -->
+    <text x="52" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="42" font-weight="800" letter-spacing="-0.8">
+      <tspan fill="#111827">Claude Desktop </tspan><tspan fill="url(#title-accent-l)">for Fedora</tspan>
+    </text>
+
+    <!-- Subtitle -->
+    <text x="52" y="191" fill="#374151" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400">
+      Cryptographically verified installer &amp; updater for Anthropic's official client.
+    </text>
+    <text x="52" y="214" fill="#5B677A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="400">
+      Built for Fedora Workstation, Silverblue, Kinoite, and Bazzite — straight in ~/.local.
+    </text>
+
+    <!-- Feature Spec Pills -->
+    <g transform="translate(52, 248)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">
+      <rect x="0" y="0" width="140" height="30" rx="8" fill="#FFFFFF" stroke="#D5DCE6" stroke-width="1"/>
+      <circle cx="15" cy="15" r="3" fill="#1A7F37"/>
+      <text x="26" y="19" fill="#1F2937">Pinned OpenPGP</text>
+
+      <rect x="150" y="0" width="134" height="30" rx="8" fill="#FFFFFF" stroke="#D5DCE6" stroke-width="1"/>
+      <circle cx="165" cy="15" r="3" fill="#2F5FA3"/>
+      <text x="176" y="19" fill="#1F2937">Atomic Symlink</text>
+
+      <rect x="294" y="0" width="114" height="30" rx="8" fill="#FFFFFF" stroke="#D5DCE6" stroke-width="1"/>
+      <circle cx="309" cy="15" r="3" fill="#C65D3B"/>
+      <text x="320" y="19" fill="#1F2937">No Layering</text>
+
+      <rect x="418" y="0" width="124" height="30" rx="8" fill="#FFFFFF" stroke="#D5DCE6" stroke-width="1"/>
+      <circle cx="433" cy="15" r="3" fill="#7C3AED"/>
+      <text x="444" y="19" fill="#1F2937">Python Stdlib</text>
+    </g>
+
+    <!-- Soft framing rim behind dark terminal card for depth on light canvas -->
+    <rect x="684" y="40" width="466" height="248" rx="14" fill="#0F172A" fill-opacity="0.10"/>
+
+    <!-- Right Terminal Card (high-contrast obsidian console inset) -->
+    <g clip-path="url(#term-clip-l)">
+      <rect x="682" y="36" width="466" height="248" fill="#0F1520"/>
+      <!-- Header bar -->
+      <rect x="682" y="36" width="466" height="36" fill="#172031"/>
+      <line x1="682" y1="72" x2="1148" y2="72" stroke="#28354C" stroke-width="1"/>
+
+      <!-- Window controls -->
+      <circle cx="704" cy="54" r="4.5" fill="#E06C75" opacity="0.88"/>
+      <circle cx="720" cy="54" r="4.5" fill="#E5C07B" opacity="0.88"/>
+      <circle cx="736" cy="54" r="4.5" fill="#3FB950" opacity="0.88"/>
+
+      <!-- Header title & verified badge -->
+      <text x="915" y="58" text-anchor="middle" fill="#9FB0C7" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">claude-update</text>
+
+      <rect x="1062" y="44" width="72" height="20" rx="10" fill="#238636" fill-opacity="0.28" stroke="#3FB950" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="1098" y="57.5" text-anchor="middle" fill="#6EE787" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" letter-spacing="0.8">VERIFIED</text>
+
+      <!-- Terminal content -->
+      <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.2">
+        <text x="702" y="102">
+          <tspan fill="#F09474" font-weight="700">$</tspan>
+          <tspan fill="#F1F5F9"> claude-update install</tspan>
+        </text>
+
+        <text x="702" y="132" fill="#4ADE80" font-weight="700">✓</text>
+        <text x="722" y="132" fill="#94A3B8">key.asc</text>
+        <text x="824" y="132" fill="#E2E8F0">31DD···1A7E CACE</text>
+
+        <text x="702" y="158" fill="#4ADE80" font-weight="700">✓</text>
+        <text x="722" y="158" fill="#94A3B8">Release.gpg</text>
+        <text x="824" y="158" fill="#E2E8F0">GOODSIG · Valid-Until ok</text>
+
+        <text x="702" y="184" fill="#4ADE80" font-weight="700">✓</text>
+        <text x="722" y="184" fill="#94A3B8">Packages</text>
+        <text x="824" y="184" fill="#E2E8F0">SHA-256 + size verified</text>
+
+        <text x="702" y="210" fill="#4ADE80" font-weight="700">✓</text>
+        <text x="722" y="210" fill="#94A3B8">unpack</text>
+        <text x="824" y="210" fill="#7CC4FF">~/.local/share/.../current</text>
+
+        <!-- Divider + status footer -->
+        <line x1="702" y1="232" x2="1128" y2="232" stroke="#243147" stroke-width="1"/>
+        <circle cx="708" cy="256" r="4" fill="#4ADE80"/>
+        <text x="722" y="260" fill="#B6C4D8" font-size="11.5">Ready · Native Wayland · systemd timer active</text>
+      </g>
+    </g>
+
+    <!-- Terminal card border -->
+    <rect x="682" y="36" width="466" height="248" rx="13" fill="none" stroke="#2D3B54" stroke-width="1.2"/>
+  </g>
+
+  <!-- Outer hairline border -->
+  <rect x="1" y="1" width="1198" height="318" rx="18" fill="none" stroke="#D4DCE8" stroke-width="1.2"/>
+</svg>
