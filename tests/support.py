@@ -56,7 +56,8 @@ def default_files(version: str) -> dict[str, bytes | tuple[bytes, int] | str]:
         "com.anthropic.Claude.search-provider.ini": b"[Shell Search Provider]\n",
         "usr/lib/claude-desktop/resources/gnome-search-provider/"
         "com.anthropic.Claude.SearchProvider.service": (
-            b"[D-BUS Service]\nExec=/usr/lib/claude-desktop/search-provider\n"
+            b"[D-BUS Service]\nName=com.anthropic.Claude.SearchProvider\n"
+            b"Exec=/usr/lib/claude-desktop/search-provider\n"
         ),
         "usr/share/applications/com.anthropic.Claude.desktop": (
             b"[Desktop Entry]\nName=Claude\nExec=claude-desktop %u\nIcon=claude-desktop\n"
@@ -349,6 +350,12 @@ class FakeTools:
         elif args[0] == "notify-send":
             code = self.notify_returncode
             stdout = self.notify_stdout
+        elif args[0] == "update-desktop-database" and len(args) > 1 and Path(args[1]).is_dir():
+            (Path(args[1]) / "mimeinfo.cache").touch()
+        elif args[0] == "update-mime-database" and len(args) > 1 and Path(args[1]).is_dir():
+            (Path(args[1]) / "mime.cache").touch()
+        elif args[:3] == ["gtk-update-icon-cache", "-f", "-t"] and len(args) > 3 and Path(args[3]).is_dir():
+            (Path(args[3]) / "icon-theme.cache").touch()
         return subprocess.CompletedProcess(args, code, stdout, "")
 
     def ran(self, *prefix: str) -> bool:

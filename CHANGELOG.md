@@ -16,6 +16,9 @@ and this project follows [Semantic Versioning](https://semver.org/).
   and package downloads, prefer signed `Packages.gz` (with streaming
   `MAX_TEXT_BYTES` cap and fallback to `Packages`), and abort downloads early
   when exceeding `min(max_bytes, expected_size)`.
+- Match dark-theme output in the `claude-desktop` launcher with POSIX `case`
+  (removing the `grep` subprocess) and skip rewriting unchanged integration
+  files or rebuilding unchanged desktop/MIME/icon caches on `update`.
 
 ### Fixed
 
@@ -49,6 +52,18 @@ and this project follows [Semantic Versioning](https://semver.org/).
   `timer: false` on fresh `install --no-timer`, validate `installed_version`
   against `VERSION_RE`, and report running PIDs in `status` even if `current`
   is missing.
+- Strip all occurrences of the `xdg-open` shim directory from `PATH` safely
+  (preventing infinite `exec` loops, globbing, and empty-`PATH` search) and
+  avoid adding a trailing `:` to an empty `PATH` in the launcher.
+- Harden desktop integration generation: escape `%` and `\` and reject control
+  characters in `.desktop`/`systemd` unit paths, handle spaced `Exec =`/`TryExec =`,
+  validate `Name=com.anthropic.Claude.SearchProvider` and shell-quote paths in
+  the D-Bus search provider `.service`, render launcher templates in a single
+  pass, and escape Pango markup in notification bodies.
+- Deduplicate runtime checks in `notify_update`, `install`, `doctor`, and GPG
+  helpers; treat Debian-equivalent versions (`compare_versions == 0`) as up to
+  date; clean up temporary symlinks on failure; and report missing `sudo` in
+  `cowork` cleanly without a traceback.
 
 ## [0.1.0] - 2026-12-05
 
