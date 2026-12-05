@@ -50,7 +50,7 @@
 - **Доказательство и влияние:** `claude-update:820` (`app_root`) и `843` (`versions_dir`) без `.resolve()`, тогда как `os.readlink("/proc/<pid>/exe")` возвращает канонический путь → `running_pids()` возвращает `[]`, `uninstall` сносит работающее приложение, `prune_versions` удаляет исполняемую версию.
 - **Решение и риски:** использовать `paths.app_root.resolve()` и `paths.versions_dir.resolve()` в `_running_entries`/`running_version_dirs`. Риски: нулевые.
 - **Приёмка:** тест с `home_link -> real_home` и замоканным `os.readlink` (канонический путь) падает до фикса и проходит после.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: поведение `/proc/self/exe` подтверждено | шаг: реализация | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`paths.app_root.resolve()` и `paths.versions_dir.resolve()` в `_running_entries`/`running_version_dirs`) | проверка: `test_running_detection_canonicalizes_symlinked_home` (RED→GREEN) и `make check` (`139/139`) | шаг: ревью и слияние PR | попыток: 0.
 
 ### AUD-003 — Исправить откат `activate()`, `--force` на запущенной версии и удаление устаревших файлов интеграции
 - **Трекер:** [#9](https://github.com/snaplyze/claude-desktop-fedora/issues/9) | **Тип:** дефект атомарности / целостности данных | **Приоритет:** `P1` | **Трудоёмкость:** `M` | **Зависимости:** `AUD-002`
@@ -59,7 +59,7 @@
 - **Доказательство и влияние:** `claude-update:1228` (`os.rename(root / APP_SUBDIR, target)` вне `try:` на `1229` → битый `current`), `1238` (безусловный `shutil.rmtree(backup)` при `--force` на запущенной версии + коллизия `.old-<pid>`), `1192-1200,1242-1251` (`write_manifest` не удаляет `old_files - new_files` → сиротские иконки/MIME/D-Bus).
 - **Решение и риски:** уникальный `backup` в `versions_dir`, перенос `os.rename(root / APP_SUBDIR, target)` внутрь `try:` с откатом на `BaseException`; при `--force` на запущенной версии оставлять исполняемый каталог до следующего `prune_versions` (или уникальный суффикс); запись `manifest.json` сразу после `swap_symlink` и удаление `old_files - new_files` внутри `$HOME`. Риски: сохранить прохождение всех `InstallTests`.
 - **Приёмка:** тесты на сбой `os.rename`/внутри `activate()`, `--force` на запущенной версии и обновление V1→V2 с исчезнувшим файлом интеграции.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: подтверждено по коду | шаг: реализация после `AUD-002` | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (уникальный `.old-<ver>-<pid>-<hex>`, `os.rename` внутри `try:` с откатом, сохранение запущенного backup при `--force` до следующего prune, запись манифеста и удаление `old_files - new_files` внутри `$HOME`) | проверка: 3 новых теста в `InstallTests` (RED→GREEN) и `make check` (`139/139`) | шаг: ревью и слияние PR | попыток: 0.
 
 ### AUD-004 — Исправить блокировки, конкурентность и краевые сценарии `cmd_uninstall` и `cmd_verify_upstream --download`
 - **Трекер:** [#10](https://github.com/snaplyze/claude-desktop-fedora/issues/10) | **Тип:** дефект конкурентности / жизненного цикла | **Приоритет:** `P1` | **Трудоёмкость:** `M` | **Зависимости:** `AUD-002`
@@ -68,7 +68,7 @@
 - **Доказательство и влияние:** `cmd_uninstall` (`1405-1439`) не берёт `locked(paths)`, не перепроверяет `running_pids` после `confirm()`, падает `TypeError` на `"files": null` (`1415`), выходит на `1408-1410` до `remove_self`, не останавливает `NOTIFY_UNIT` (`1068-1073`); `cmd_verify_upstream` (`1494-1507`) создаёт `app_root`/`.staging-*` без лока вопреки `cmd_install:1183-1184` → гонка с `auto_update`, traceback, висящий до 1 ч notify-юнит, пустой `app_root`.
 - **Решение и риски:** в `cmd_uninstall` проверять `isinstance(raw_files, list)` и предупреждать о битом манифесте, обрабатывать `remove_self` без `app_root`, брать `locked(paths)` с перепроверкой `running_pids` после `confirm()`, останавливать `claude-update-notify.service`, удалять `state_dir` в конце; в `cmd_verify_upstream` использовать изолированный каталог вне `app_root` (`XDG_CACHE_HOME` или `/var/tmp` + `check_free_space`). Риски: учитывать малый `/tmp` tmpfs.
 - **Приёмка:** тесты на отказ `uninstall` под `locked(paths)`, `manifest={"files": null}`, `uninstall -y` затем `uninstall -y --self`, `systemctl --user stop claude-update-notify.service`, `not paths.app_root.exists()` после `verify-upstream --download`.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: подтверждено по коду | шаг: реализация после `AUD-002` | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`locked(paths)` + перепроверка `running_pids` после `confirm()`, валидация `manifest["files"]`, `--self` без `app_root`, `systemctl --user stop claude-update-notify.service`, удаление `state_dir` в конце; `verify-upstream --download` в `XDG_CACHE_HOME`/`~/.cache` с `check_free_space`) | проверка: новые тесты `UninstallTests`/`CheckAndStatusTests` (RED→GREEN) и `make check` (`139/139`) | шаг: ревью и слияние PR | попыток: 0.
 
 ### AUD-005 — Потоковая распаковка `.deb`/`.tar.zst` без лишних дисковых копий и устойчивость `ar`/`tar`-парсера
 - **Трекер:** [#11](https://github.com/snaplyze/claude-desktop-fedora/issues/11) | **Тип:** производительность (продукт) / надёжность парсера | **Приоритет:** `P1` | **Трудоёмкость:** `M` | **Зависимости:** нет
@@ -104,12 +104,12 @@
   - *Путь и нагрузка:* `cmd_background_check` (`auto_update=True`) при новой версии (10 HTTP/TLS-запросов + 8 процессов GPG вместо 5 и 4).
   - *Инварианты:* `DebPackage` иммутабелен (`frozen=True`); перепроверка `installed_version`, `update_only` и запрет даунгрейда остаются внутри `locked(paths)`.
   - *Базовый замер:* 2 вызова `fetch_latest` (= 2 × `27.4 ms` локально в снимке + 2× сетевой RTT).
-  - *Целевой предел:* цель по времени не задана: нужно решение владельца (структурно ровно 1 вызов `fetch_latest`).
+  - *Целевой предел:* ровно `1` вызов `fetch_latest` до скачивания `.deb` и 0 ложных уведомлений при no-op (применено по полномочиям владельца).
   - *Способ сравнения:* счётчик вызовов `fetch_latest` и wall-time `cmd_background_check` в `MockRepo` (искусственный RTT 50 мс/запрос) «до/после».
   - *Что удаляется:* повторный `fetch_latest(ctx)` в `auto_update` и недостижимые `if rc == 0:` (`1352,1396`).
 - **Решение и риски:** выделить `_install(ctx, *, pkg: DebPackage | None = None, ...) -> str | None`; передавать `pkg` из `cmd_background_check`, слать `notify` только при `installed is not None`, очищать `state_dir/notified` при установке. Риски: минимальные.
 - **Приёмка:** `BackgroundCheckTests` подтверждает ровно 1 вызов `fetch_latest` при `auto_update=True` и отсутствие уведомления при no-op в `cmd_background_check`/`cmd_notify_wait`.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: подтверждено по коду | шаг: реализация после `AUD-004` | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`_install(..., pkg=...) -> str | None`, очистка `state_dir/notified`, блокировка `notified` в `cmd_background_check`, удалены мёртвые `if rc == 0:`) | проверка: замер в `MockRepo` с RTT 50 мс (`fetch_latest` `2→1`, `http_get` `7→4`, wall `446.5→257.2 ms`), `BackgroundCheckTests` (RED→GREEN), `make check` (`139/139`) | шаг: ревью и слияние PR | попыток: 0.
 
 ### AUD-008 — Включить GitHub Immutable Releases и сделать `release.yml` (`publish`) идемпотентным с SemVer-выбором `--latest`
 - **Трекер:** [#14](https://github.com/snaplyze/claude-desktop-fedora/issues/14) | **Тип:** сборка и доставка / цепочка поставок | **Приоритет:** `P1` | **Трудоёмкость:** `M` | **Зависимости:** нет
@@ -173,7 +173,7 @@
 - **Результат и границы:** `--dry-run` не создаёт файлов на диске, `--no-timer` пишет `timer: false`, `config.json` сохраняет неизвестные ключи и предупреждает о битом JSON, `status --json` консистентен. Границы: `claude-update:812-816,853-868,1162,1177,1209,1282,1317-1339` и `InstallTests`/`TimerAndConfigTests`/`CheckAndStatusTests`.
 - **Доказательство и решение:** `installed_version` (`812-816`) принимает `""`; `load_config`/`save_config` (`853-868`) молча затирают битый JSON и неизвестные ключи; `locked(paths)` (`1162`) создаёт `lock` до `dry_run` (`1177`); `install --no-timer` (`1209`) не пишет `timer: false`; `cmd_status:1282` скрывает `running_pids` при `not current`; RMW `cmd_timer`/`cmd_config` (`1317-1339`) без лока. Применить `nullcontext()` при `dry_run`, `timer: False`, `VERSION_RE`, `app_root.exists()` в `cmd_status`, сохранение неизвестных ключей и RMW под `locked(paths)`. Риски: сохранить `test_config_roundtrip_and_garbage`.
 - **Приёмка:** тесты на `not state_dir.exists()` после `--dry-run`, `timer_configured: false` после `--no-timer`, сохранение неизвестных ключей `config.json` и `installed_version is None` на `""`.
-- **Текущая запись:** `OPEN (учтено)` | решение намечено | проверка: создание `lock` подтверждено | шаг: после `AUD-004` | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`nullcontext()` при `--dry-run`, `timer: False` при свежем `install --no-timer`, `VERSION_RE` в `installed_version`, `app_root.exists()` в `cmd_status`, сохранение неизвестных ключей и предупреждение о битом `config.json`, RMW под `locked(paths)`) | проверка: `InstallTests`/`CheckAndStatusTests`/`TimerAndConfigTests` (RED→GREEN), `make check` (`139/139`) | шаг: ревью и слияние PR | попыток: 0.
 
 ### AUD-015 — Доработка `install.sh`, `uninstall.sh`, `cmd_self_update` и офлайн-тесты `ShimTests`
 - **Трекер:** [#21](https://github.com/snaplyze/claude-desktop-fedora/issues/21) | **Тип:** доставка / производительность (продукт) / тесты | **Приоритет:** `P2` | **Трудоёмкость:** `M` | **Зависимости:** `AUD-001`

@@ -432,11 +432,20 @@ class ArchiveFormatTests(unittest.TestCase):
 class PathsTests(unittest.TestCase):
     def test_xdg_overrides_must_be_absolute(self) -> None:
         paths = cli.Paths.from_env(
-            {"HOME": "/home/u", "XDG_DATA_HOME": "relative/dir", "XDG_CONFIG_HOME": "/cfg"}
+            {
+                "HOME": "/home/u",
+                "XDG_DATA_HOME": "relative/dir",
+                "XDG_CONFIG_HOME": "/cfg",
+                "XDG_CACHE_HOME": "/cache",
+            }
         )
         self.assertEqual(paths.data_home, Path("/home/u/.local/share"))
         self.assertEqual(paths.config_home, Path("/cfg"))
+        self.assertEqual(paths.cache_dir, Path("/cache"))
         self.assertEqual(paths.app_root, Path("/home/u/.local/share/claude-desktop-fedora"))
+
+        fallback = cli.Paths.from_env({"HOME": "/home/u", "XDG_CACHE_HOME": "rel"})
+        self.assertEqual(fallback.cache_dir, Path("/home/u/.cache"))
 
 
 class SystemdQuoteTests(unittest.TestCase):

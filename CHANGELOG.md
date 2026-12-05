@@ -19,6 +19,26 @@ and this project follows [Semantic Versioning](https://semver.org/).
   enforce `MAX_EXTRACT_BYTES` and `MAX_EXTRACT_FILES` during streaming unpack
   (including `.zst` streams), and report corrupt archive errors cleanly without
   tracebacks.
+- Canonicalize `app_root` and `versions_dir` when matching `/proc/<pid>/exe` so
+  running-process detection works on symlinked home paths such as Fedora
+  Atomic's `/home -> /var/home`.
+- Roll back `activate()` on any failure (including `os.rename`), preserve a
+  running version's directory during `install --force` until the next prune,
+  and remove obsolete integration files on upgrade.
+- Serialize `uninstall`, `timer`, `config`, and notification marker updates
+  under `locked()`, re-check running processes after confirmation, stop
+  `claude-update-notify.service` on disable/uninstall, handle corrupt
+  `manifest.json`/`config.json` gracefully (preserving unknown config keys),
+  allow `uninstall --self` after app removal, and run
+  `verify-upstream --download` in an isolated cache directory without creating
+  `app_root`.
+- Avoid redundant `fetch_latest()` in `background-check` with auto-update
+  enabled, clear the `notified` marker on install, and suppress spurious
+  "updated" notifications on no-op runs.
+- Keep `install --dry-run` completely read-only (no `state_dir/lock`), persist
+  `timer: false` on fresh `install --no-timer`, validate `installed_version`
+  against `VERSION_RE`, and report running PIDs in `status` even if `current`
+  is missing.
 
 ## [0.1.0] - 2026-12-05
 
