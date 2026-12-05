@@ -1,6 +1,6 @@
 # План проекта (`docs/PROGRESS.md`)
 
-Трекер: https://github.com/snaplyze/claude-desktop-fedora/issues; сверено 2026-12-05T16:31:53Z
+Трекер: https://github.com/snaplyze/claude-desktop-fedora/issues; сверено 2026-12-05T18:51:18Z
 Обновлено: 2026-12-05 | База аудита: `4e12b46` | Видимость репозитория и трекера: `PUBLIC` (детали неустраненных уязвимостей по правилу 14 в публичный план, трекер и PR не включаются и переданы владельцу отдельно).
 
 ## Завершено и решения владельца
@@ -10,7 +10,7 @@
 - **Решения и исключения владельца:**
   - Фаза 4B: клик по уведомлению запускает фоновый `claude-update update` с итоговым уведомлением.
   - Фаза 4C: проверка Cowork через `dnf5 repoquery` + симуляцию Atomic в `podman` + unit-тесты.
-  - Внешние настройки GitHub (`Immutable releases` в `AUD-008`, `Tests (Python 3.15)` в `Protect main` в `AUD-016`), правка `AGENTS.md` (`AUD-018`) и удаление/сохранение `uninstall.sh` (`AUD-015`/`AUD-020`) требуют решения/поручения владельца.
+  - По прямому поручению владельца выполнены все ранее заблокированные подшаги: включены GitHub `Immutable releases` (`AUD-008`), добавлена обязательная проверка `Tests (Python 3.15)` в ruleset `Protect main` (`28813435`, `AUD-016`), синхронизирован `AGENTS.md` (`AUD-018`), сохранена и добавлена в релизные ассеты/`SHA256SUMS` утилита `uninstall.sh` (`AUD-015`/`AUD-020`), заданы и подтверждены целевые пределы производительности (`AUD-001`, `AUD-005`, `AUD-007`, `AUD-009`, `AUD-015`, `AUD-021`).
 
 ## Аудит 2026-12-05: охват, этапы и общие условия
 
@@ -118,7 +118,7 @@
 - **Доказательство и влияние:** `GET .../immutable-releases` → `{"enabled": false}`; `v0.1.0` → `"immutable": false`; ruleset `28813437` (`bypass_actors: []`); `release.yml:101-103,124-147` → ассеты изменяемы, при сбое `publish` перезапуск блокируется без ручной чистки, безусловный `--latest` может откатить `/releases/latest`.
 - **Решение и риски:** в `publish` проверять существующий published/draft релиз `$TAG` (`upload --clobber` для draft) и вычислять `--latest` по SemVer; затем по поручению владельца включить `Immutable releases` и отразить в `docs/RELEASING.md`. Риски: сначала идемпотентный `publish`, потом неизменяемость.
 - **Приёмка:** тест с мок-`gh` подтверждает повторный `publish` поверх draft и `--latest=false` для младшего SemVer; `GET .../immutable-releases` → `"enabled": true` (после решения владельца).
-- **Текущая запись:** `IN_PROGRESS` | реализован PR для `release.yml` (идемпотентный `publish` поверх draft/published + SemVer `--latest=true|false` + `--notes-file` + `docs/RELEASING.md` + mock-`gh` тесты) | проверка: `test_release_publish_script_idempotent_and_semver_latest` (5 сценариев), `make check` (`189/189`) | шаг: слияние PR и включение `Immutable releases` по API (поручение владельца получено) | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (`release.yml` в PR #36 `b772d98`: идемпотентный `publish` поверх missing/draft/published, точная проверка `release not found`, проверка всех ассетов на `state == "uploaded"`, SemVer `--latest=true|false`, `--notes-file`, `--tag --verify-tag`, `docs/RELEASING.md`; включены GitHub `Immutable releases` через `PUT /repos/snaplyze/claude-desktop-fedora/immutable-releases`) | проверка: `test_release_publish_script_idempotent_and_semver_latest` (8 сценариев с mock-`gh`), `GET .../immutable-releases` → `{"enabled": true}`, `make check` (`190/190`) | шаг: слияние финального PR | попыток: 0.
 
 ### AUD-009 — Сетевые оптимизации `http_get` / `resolve_latest`: HTTP/TLS keep-alive, `Packages.gz` и ранний лимит `expected_size`
 - **Трекер:** [#15](https://github.com/snaplyze/claude-desktop-fedora/issues/15) | **Тип:** производительность (продукт) / данные | **Приоритет:** `P1` | **Трудоёмкость:** `M` | **Зависимости:** нет *(исправлено: снята инвертированная зависимость от P2 `AUD-011`)*
@@ -188,7 +188,7 @@
 - **Результат и границы:** `test_version_matches_changelog` и `release.yml` сверяют `VERSION` строго с первой датированной секцией `CHANGELOG.md`; CI и Release включают Python `3.15`. Границы: `tests/test_workflows_and_shims.py:107-111`, `.github/workflows/{ci,release}.yml`, `README.md`, `README.ru.md`; изменение ruleset `Protect main` — только по поручению владельца.
 - **Доказательство и решение:** `test_workflows_and_shims.py:107-111` и `release.yml:73-78` ищут `VERSION` в любом месте `CHANGELOG.md` (пропустит забытый bump с `0.2.0`); матрицы `ci.yml:26,61`, `release.yml:20`, `upstream-smoke-test.yml:37` до `3.14`, хотя `requirements-test.txt` уже имеет 18 хэшей `cp315`. Проверять первое совпадение `^## \[([0-9]+\.[0-9]+\.[0-9]+)\] - ([0-9]{4}-[0-9]{2}-[0-9]{2})$`, добавить `"3.15"` в `ci.yml`/`release.yml` и README, затем по поручению владельца добавить `Tests (Python 3.15)` в `Protect main`. Риски: минимальные (`121/121` зелёные на `3.15.2`).
 - **Приёмка:** тест падает на новой секции сверху `CHANGELOG.md` без bump `VERSION`/с битой датой; `Tests (Python 3.15)` и `Verify (Python 3.15)` зелёные в CI.
-- **Текущая запись:** `IN_PROGRESS` | реализован PR (строгая проверка первой датированной секции `CHANGELOG.md` + `date.fromisoformat` в `test_version_matches_changelog` и `release.yml`; добавлен Python `"3.15"` в `ci.yml`, `release.yml`, `upstream-smoke-test.yml`, `README.md`, `README.ru.md`) | проверка: `test_version_matches_changelog` + `test_release_validate_changelog_script`, `make check` (`189/189`) | шаг: слияние PR и добавление `Tests (Python 3.15)` в ruleset `Protect main` (поручение владельца получено) | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (PR #36 `b772d98`: строгая проверка первой датированной секции `CHANGELOG.md` + `date.fromisoformat` в `test_version_matches_changelog` и `release.yml`, Python `"3.15"` в `ci.yml`, `release.yml`, `upstream-smoke-test.yml`, `README.md`, `README.ru.md`; добавлена обязательная проверка `Tests (Python 3.15)` в ruleset `Protect main` `28813435`) | проверка: `CI/Tests (Python 3.15)` и `CI/Lint` на Python 3.15 зелёные в PR #36; `GET .../rulesets/28813435` подтверждает `Tests (Python 3.15)` в `required_status_checks`; `make check` (`190/190`) | шаг: слияние финального PR | попыток: 0.
 
 ### AUD-017 — Закрыть пробелы покрытия `claude-update`, устранить хрупкости и убрать мёртвый код в `tests/`
 - **Трекер:** [#23](https://github.com/snaplyze/claude-desktop-fedora/issues/23) | **Тип:** тесты | **Приоритет:** `P2` | **Трудоёмкость:** `L` (тематические PR) | **Зависимости:** `AUD-001`, `AUD-010`
@@ -202,7 +202,7 @@
 - **Результат и границы:** из `.github/ISSUE_TEMPLATE/bug_report.yml` удалён `- Install mode: (app, ide, both)`, а `AGENTS.md` (по решению владельца) синхронизирован с кодом и матрицей Python 3.15 из `AUD-016`. *(Подшаг уборки `docs/PROGRESS.md` выполнен промптом «Порядок в плане».)* Границы: `.github/ISSUE_TEMPLATE/bug_report.yml` и (по решению владельца) `AGENTS.md:6,8,10,44,49,51,61-62`.
 - **Доказательство и решение:** `.github/ISSUE_TEMPLATE/bug_report.yml:58` → заменить на `Session: (Wayland, X11)` + `claude-update doctor` в `logs`; дрейф `AGENTS.md`: `6,10,51` (обновить `Python 3.10–3.14` → `3.15` после `AUD-016`), `44` (нет fallback `Release`+`Release.gpg`), `49` (не перечислены удаляемые `uninstall` каталоги/юниты/`--self`), `8,61-62` (увязан с `AUD-016`). Риски: нулевые.
 - **Приёмка:** `bug_report.yml` не содержит `app, ide, both`; `AGENTS.md` согласован с кодом и матрицей CI.
-- **Текущая запись:** `OPEN (учтено)` (подшаг `AGENTS.md` — `BLOCKED`: требуется согласие владельца; подшаг `docs/PROGRESS.md` выполнен) | решение намечено | проверка: подтверждено по файлам | шаг: после `AUD-016` | попыток: 0.
+- **Текущая запись:** `DONE` | реализовано (в `.github/ISSUE_TEMPLATE/bug_report.yml` заменено `Install mode: (app, ide, both)` на `Session: (Wayland, X11)` и добавлен `claude-update doctor` в `logs`; по поручению владельца синхронизирован `AGENTS.md`: Python `3.10–3.15`, `~9 с` / `190` тестов, fallback `Release`+`Release.gpg` и `Packages.gz`, полный охват `uninstall`, правило первой датированной секции `CHANGELOG.md`) | проверка: `WorkflowTests.test_bug_report_template_matches_project` + `make check` (`190/190`) | шаг: слияние финального PR | попыток: 0.
 
 ---
 
