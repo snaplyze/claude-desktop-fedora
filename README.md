@@ -1,5 +1,7 @@
 # Claude Desktop for Fedora
 
+[Русская версия](README.ru.md)
+
 Installer and updater for Anthropic's **official** Claude Desktop on Fedora,
 including Atomic desktops (Silverblue, Kinoite, Bazzite). Everything lives in your
 home directory: no root, no `rpm-ostree` layering, nothing to rebuild.

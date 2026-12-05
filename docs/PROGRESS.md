@@ -45,18 +45,20 @@ Last updated: 2026-12-05
 - **Phase 4C — Atomic, `cowork`, and `dnf5`** (`bf86cac`):
   - Verified `COWORK_PACKAGES` on Fedora 45 via `dnf5 repoquery` (`qemu-system-x86-core-2:11.1.3-1.fc45.x86_64`, `edk2-ovmf-20261117-3.fc45.noarch`, `virtiofsd-1.15.0-1.fc45.x86_64`), checked file paths (`/usr/bin/qemu-system-x86_64`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd`, `/usr/libexec/virtiofsd`), and verified `dnf install -y` syntax on `dnf5 5.4.8.0`.
   - Simulated Atomic (`/run/ostree-booted`) in `registry.fedoraproject.org/fedora:45` `podman` container (`cowork`, `doctor`, `install --dry-run` against real Anthropic); fixed `cowork_steps()` falling back to `pwd.getpwuid(os.getuid()).pw_name` when `USER` is unset. (Full Silverblue/Kinoite VM boot/layering not tested here.)
-- **Phase 4D — `check --json` and `status --json`**:
+- **Phase 4D — `check --json` and `status --json`** (`b65f89c`):
   - Added `--json` flag to `check` (preserving exit code `100` on update available) and `status`; documented in `README.md` and `CHANGELOG.md`.
   - Verified with unit tests and live runs against real Anthropic in isolated temp `HOME`.
+- **Phase 4E — `README.ru.md`**:
+  - Created `README.ru.md` mirroring `README.md` and added cross-links between both READMEs.
 
 ## In progress
 
-- **Phase 4E — `README.ru.md`**:
-  - Add Russian README mirroring `README.md` and link from `README.md`.
+- **Phase 4F — Release `0.1.0` dry-run preparation (NO publishing)**:
+  - Finalize `CHANGELOG.md`, run local dry-run of `.github/workflows/release.yml` staging/verification logic, clean `dist/`, and verify final `make check`.
 
 ## Next
 
-- 4F: Release `0.1.0` dry-run preparation (no tag, no push, no GitHub release).
+- Owner review & explicit instruction if/when ready to `git push` / tag `v0.1.0`.
 
 ## Open questions / Rulings
 
