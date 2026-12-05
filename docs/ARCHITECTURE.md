@@ -34,7 +34,7 @@ A single-file Python CLI.
 | Area | Functions |
 | --- | --- |
 | Trust chain | `resolve_latest`, `verify_inrelease`, `verify_release_detached`, `parse_release`, `parse_packages`, `select_latest` |
-| Unpacking | `extract_ar_data_member`, `extract_data_archive`, `validate_layout` |
+| Unpacking | `open_ar_data_member`, `extract_data_stream`, `extract_deb_data`, `validate_layout` |
 | Install | `cmd_install`, `activate`, `install_integration`, `install_launchers` |
 | Background | `timer_enable`, `cmd_background_check`, `notify_update`, `cmd_notify_wait`, `notify` |
 

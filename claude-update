@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import bz2
 import contextlib
 import fcntl
+import gzip
 import hashlib
 import http.client
+import io
 import json
+import lzma
 import os
 import platform
 import pwd
@@ -19,9 +23,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,8 +57,10 @@ CLI_VERSION_RE = re.compile(r'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTIL
 MAX_TEXT_BYTES = 16 * 1024 * 1024
 MAX_DEB_BYTES = 2 * 1024 * 1024 * 1024
 MAX_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
+MAX_EXTRACT_FILES = 20_000
 MAX_SELF_BYTES = 4 * 1024 * 1024
 MIN_FREE_BYTES = 1024 * 1024 * 1024
+ZSTD_TIMEOUT = 300
 
 # Only these parts of the .deb are used; everything else (and anything that
 # would land outside of them) is ignored while unpacking.
@@ -647,8 +655,96 @@ def fetch_latest(ctx: Ctx) -> DebPackage:
 # ---------------------------------------------------------------------------
 
 
-def extract_ar_data_member(deb: Path, dest_dir: Path) -> Path:
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+class _BoundedReader(io.RawIOBase):
+    """Read an exact byte slice from an open archive without copying to disk."""
+
+    def __init__(self, fh: IO[bytes], size: int) -> None:
+        self._fh = fh
+        self._remaining = size
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        to_read = self._remaining if size is None or size < 0 else min(self._remaining, size)
+        if to_read == 0:
+            return b""
+        chunk = self._fh.read(to_read)
+        if not chunk:
+            raise UpdateError("truncated Debian package")
+        self._remaining -= len(chunk)
+        return chunk
+
+    def readinto(self, b: Any) -> int:
+        chunk = self.read(len(b))
+        n = len(chunk)
+        b[:n] = chunk
+        return n
+
+
+class _LimitedReader(io.RawIOBase):
+    """Cap total decompressed bytes, watchdog timeout, and decompressor errors."""
+
+    def __init__(
+        self,
+        stream: IO[bytes],
+        limit: int,
+        *,
+        timed_out: threading.Event | None = None,
+        read_errors: tuple[type[BaseException], ...] = (),
+    ) -> None:
+        self._stream = stream
+        self._limit = limit
+        self._timed_out = timed_out
+        self._read_errors = read_errors
+        self._seen = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def _read_chunk(self, max_bytes: int) -> bytes:
+        if self._timed_out is not None and self._timed_out.is_set():
+            raise UpdateError("timed out decompressing the data archive")
+        to_read = min(max_bytes, max(1, self._limit - self._seen + 1))
+        try:
+            chunk = self._stream.read(to_read)
+        except self._read_errors as exc:
+            if self._timed_out is not None and self._timed_out.is_set():
+                raise UpdateError("timed out decompressing the data archive") from exc
+            raise UpdateError(f"could not unpack the data archive: {exc}") from exc
+        if self._timed_out is not None and self._timed_out.is_set():
+            raise UpdateError("timed out decompressing the data archive")
+        self._seen += len(chunk)
+        if self._seen > self._limit:
+            raise UpdateError("the package unpacks to an unreasonable size")
+        return chunk
+
+    def read(self, size: int = -1) -> bytes:
+        if size is not None and size >= 0:
+            return b"" if size == 0 else self._read_chunk(size)
+        chunks: list[bytes] = []
+        while chunk := self._read_chunk(65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def readinto(self, b: Any) -> int:
+        chunk = self._read_chunk(len(b))
+        n = len(chunk)
+        b[:n] = chunk
+        return n
+
+
+@contextlib.contextmanager
+def open_ar_data_member(deb: Path) -> Iterator[tuple[str, IO[bytes]]]:
+    """Locate the data.tar.* member inside a .deb and yield a bounded stream."""
     with deb.open("rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
         if fh.read(8) != b"!<arch>\n":
             raise UpdateError("the download is not a Debian package")
         while header := fh.read(60):
@@ -656,48 +752,168 @@ def extract_ar_data_member(deb: Path, dest_dir: Path) -> Path:
                 raise UpdateError("corrupt Debian package header")
             name = header[:16].decode("ascii", "replace").strip().rstrip("/")
             try:
-                size = int(header[48:58].decode("ascii").strip())
-            except ValueError as exc:
+                raw_size = header[48:58].decode("ascii").strip()
+            except UnicodeDecodeError as exc:
                 raise UpdateError("corrupt Debian package header") from exc
+            if not _is_ascii_digits(raw_size):
+                raise UpdateError("corrupt Debian package header")
+            size = int(raw_size)
+            pos = fh.tell()
+            if pos + size > file_size:
+                raise UpdateError("truncated Debian package")
             if name in DATA_MEMBERS:
                 if size > MAX_DEB_BYTES:
                     raise UpdateError("the data archive is unreasonably large")
-                out = dest_dir / name
-                remaining = size
-                with out.open("wb") as dst:
-                    while remaining:
-                        chunk = fh.read(min(remaining, 1 << 20))
-                        if not chunk:
-                            raise UpdateError("truncated Debian package")
-                        dst.write(chunk)
-                        remaining -= len(chunk)
-                return out
-            fh.seek(size + (size & 1), os.SEEK_CUR)
+                yield name, _BoundedReader(fh, size)
+                return
+            skip = size + (size & 1)
+            if pos + skip > file_size:
+                raise UpdateError("truncated Debian package")
+            fh.seek(skip, os.SEEK_CUR)
     raise UpdateError("the Debian package has no data archive")
 
 
-def _plain_tar(archive: Path, work: Path) -> Path:
-    if archive.suffix != ".zst":
-        return archive
-    out = work / "data.tar"
+@contextlib.contextmanager
+def _zstd_subprocess_stream(raw: IO[bytes], limit: int) -> Iterator[IO[bytes]]:
+    """Stream zstd decompression through the zstd binary with byte and time caps."""
     try:
-        from compression import zstd  # type: ignore[import-not-found]  # Python 3.14+
+        proc = subprocess.Popen(
+            ["zstd", "-d", "-q", "-c"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise UpdateError(
+            "zstd is required to unpack this package (sudo dnf install zstd)"
+        ) from exc
+    assert proc.stdin is not None and proc.stdout is not None
+    feeder_error: list[BaseException] = []
+    timed_out = threading.Event()
 
-        with zstd.open(archive) as src, out.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
-        return out
-    except ImportError:
-        pass
-    with out.open("wb") as dst:
+    def on_timeout() -> None:
+        timed_out.set()
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+    timer = threading.Timer(ZSTD_TIMEOUT, on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    def feed() -> None:
+        assert proc.stdin is not None
         try:
-            proc = subprocess.run(["zstd", "-d", "-q", "-c", str(archive)], stdout=dst, check=False)
-        except FileNotFoundError as exc:
-            raise UpdateError(
-                "zstd is required to unpack this package (sudo dnf install zstd)"
-            ) from exc
-    if proc.returncode != 0:
-        raise UpdateError("could not decompress the data archive")
-    return out
+            while chunk := raw.read(65536):
+                try:
+                    proc.stdin.write(chunk)
+                except BrokenPipeError:
+                    return
+        except BaseException as exc:
+            feeder_error.append(exc)
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    reader = _LimitedReader(proc.stdout, limit, timed_out=timed_out)
+    aborted = False
+    try:
+        yield reader
+        # Drain trailing tar padding so zstd validates the frame checksum and
+        # exits cleanly instead of dying with SIGPIPE on early stdout close.
+        while reader.read(65536):
+            pass
+    except BaseException:
+        aborted = True
+        with contextlib.suppress(OSError):
+            proc.kill()
+        raise
+    finally:
+        timer.cancel()
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        if aborted:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+            feeder.join(timeout=5)
+        else:
+            try:
+                proc.wait(timeout=max(1.0, ZSTD_TIMEOUT))
+            except subprocess.TimeoutExpired as exc:
+                timed_out.set()
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=5)
+                raise UpdateError("timed out decompressing the data archive") from exc
+            finally:
+                feeder.join(timeout=5)
+            if timed_out.is_set():
+                raise UpdateError("timed out decompressing the data archive")
+            if feeder_error:
+                raise feeder_error[0]
+            if proc.returncode != 0:
+                raise UpdateError("could not decompress the data archive")
+
+
+@contextlib.contextmanager
+def _open_tar_stream(name: str, raw: IO[bytes]) -> Iterator[tarfile.TarFile]:
+    """Open a data.tar.* stream directly without writing intermediate tar files."""
+    stream_limit = MAX_EXTRACT_BYTES + 64 * 1024
+    zstd_errors: tuple[type[BaseException], ...] = ()
+    with contextlib.ExitStack() as stack:
+        decompressed: IO[bytes]
+        if name == "data.tar":
+            decompressed = _LimitedReader(raw, stream_limit)
+        elif name == "data.tar.xz":
+            decompressed = _LimitedReader(
+                stack.enter_context(lzma.open(raw, mode="rb")),
+                stream_limit,
+                read_errors=(lzma.LZMAError, EOFError),
+            )
+        elif name == "data.tar.gz":
+            decompressed = _LimitedReader(
+                stack.enter_context(gzip.GzipFile(fileobj=raw, mode="rb")),
+                stream_limit,
+                read_errors=(zlib.error, gzip.BadGzipFile, EOFError),
+            )
+        elif name == "data.tar.bz2":
+            decompressed = _LimitedReader(
+                stack.enter_context(bz2.open(raw, mode="rb")),
+                stream_limit,
+                read_errors=(OSError, EOFError),
+            )
+        elif name == "data.tar.zst":
+            try:
+                from compression import zstd  # type: ignore[import-not-found]  # Python 3.14+
+            except ImportError:
+                decompressed = stack.enter_context(_zstd_subprocess_stream(raw, stream_limit))
+            else:
+                zstd_err = getattr(zstd, "ZstdError", None)
+                if isinstance(zstd_err, type) and issubclass(zstd_err, BaseException):
+                    zstd_errors = (zstd_err,)
+                decompressed = _LimitedReader(
+                    stack.enter_context(zstd.open(raw, mode="rb")),
+                    stream_limit,
+                    read_errors=(*zstd_errors, EOFError),
+                )
+        else:
+            raise UpdateError(f"unsupported data archive format: {name}")
+        try:
+            with tarfile.open(fileobj=decompressed, mode="r|") as tf:
+                yield tf
+        except UpdateError:
+            raise
+        except (
+            tarfile.TarError,
+            lzma.LZMAError,
+            zlib.error,
+            EOFError,
+            gzip.BadGzipFile,
+            *zstd_errors,
+        ) as exc:
+            raise UpdateError(f"could not unpack the data archive: {exc}") from exc
 
 
 def _clean_member_name(raw: str) -> str:
@@ -715,50 +931,74 @@ def _wanted(name: str) -> bool:
     return any(name == p or name.startswith(p + "/") for p in EXTRACT_PREFIXES)
 
 
-def extract_data_archive(ctx: Ctx, archive: Path, dest: Path, work: Path) -> None:
-    """Unpack the parts of the data archive that we use into dest."""
-    tar_path = _plain_tar(archive, work)
+def extract_data_stream(ctx: Ctx, name: str, stream: IO[bytes], dest: Path) -> None:
+    """Unpack the parts of a data.tar.* stream that we use into dest."""
     dest_real = dest.resolve()
     total = 0
-    with tarfile.open(tar_path, mode="r|*") as tf:
+    entries = 0
+    with _open_tar_stream(name, stream) as tf:
         for member in tf:
-            name = _clean_member_name(member.name)
-            if not name or not _wanted(name):
+            entries += 1
+            if entries > MAX_EXTRACT_FILES:
+                raise UpdateError("the package contains too many entries")
+            cleaned = _clean_member_name(member.name)
+            if not cleaned or not _wanted(cleaned):
                 continue
-            target = dest / name
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            if not (member.isfile() or member.issym()):
-                ctx.warn(f"skipped {name}: unsupported entry type")
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if dest_real not in (target.parent.resolve(), *target.parent.resolve().parents):
-                raise UpdateError(f"unsafe path in the package: {member.name!r}")
-            if target.is_symlink() or target.exists():
-                if target.is_dir() and not target.is_symlink():
-                    raise UpdateError(f"conflicting entries in the package: {name}")
-                target.unlink()
-            if member.issym():
-                link = member.linkname
-                resolved = os.path.normpath(os.path.join(os.path.dirname(name), link))
-                if link.startswith("/") or resolved.startswith("..") or not _wanted(resolved):
-                    ctx.warn(f"skipped symlink {name} -> {link}: it points outside the app")
+            target = dest / cleaned
+            try:
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
                     continue
-                os.symlink(link, target)
-                continue
-            total += member.size
-            if total > MAX_EXTRACT_BYTES:
-                raise UpdateError("the package unpacks to an unreasonable size")
-            src = tf.extractfile(member)
-            if src is None:
-                continue
-            # setuid/setgid/sticky bits are dropped on purpose.
-            mode = 0o755 if member.mode & 0o111 else 0o644
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-            with os.fdopen(fd, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            os.chmod(target, mode)
+                if not (member.isfile() or member.issym()):
+                    ctx.warn(f"skipped {cleaned}: unsupported entry type")
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                parent_real = target.parent.resolve()
+                if dest_real not in (parent_real, *parent_real.parents):
+                    raise UpdateError(f"unsafe path in the package: {member.name!r}")
+                if target.is_symlink() or target.exists():
+                    if target.is_dir() and not target.is_symlink():
+                        raise UpdateError(f"conflicting entries in the package: {cleaned}")
+                    target.unlink()
+                if member.issym():
+                    link = member.linkname
+                    resolved = os.path.normpath(os.path.join(os.path.dirname(cleaned), link))
+                    if link.startswith("/") or resolved.startswith("..") or not _wanted(resolved):
+                        ctx.warn(
+                            f"skipped symlink {cleaned} -> {link}: it points outside the app"
+                        )
+                        continue
+                    os.symlink(link, target)
+                    continue
+                if member.size < 0 or total + member.size > MAX_EXTRACT_BYTES:
+                    raise UpdateError("the package unpacks to an unreasonable size")
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                # setuid/setgid/sticky bits are dropped on purpose.
+                mode = 0o755 if member.mode & 0o111 else 0o644
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+                with os.fdopen(fd, "wb") as dst:
+                    while chunk := src.read(65536):
+                        total += len(chunk)
+                        if total > MAX_EXTRACT_BYTES:
+                            raise UpdateError("the package unpacks to an unreasonable size")
+                        dst.write(chunk)
+                os.chmod(target, mode)
+            except (FileExistsError, IsADirectoryError, NotADirectoryError) as exc:
+                raise UpdateError(f"conflicting entries in the package: {cleaned}") from exc
+
+
+def extract_data_archive(ctx: Ctx, archive: Path, dest: Path) -> None:
+    """Unpack the parts of a data archive file that we use into dest."""
+    with archive.open("rb") as fh:
+        extract_data_stream(ctx, archive.name, fh, dest)
+
+
+def extract_deb_data(ctx: Ctx, deb: Path, dest: Path) -> None:
+    """Stream the data archive straight out of a .deb into dest."""
+    with open_ar_data_member(deb) as (name, stream):
+        extract_data_stream(ctx, name, stream, dest)
 
 
 def validate_layout(root: Path) -> None:
@@ -788,10 +1028,8 @@ def stage_package(ctx: Ctx, pkg: DebPackage, stage: Path) -> Path:
     ctx.log("unpacking")
     root = stage / "root"
     root.mkdir()
-    data = extract_ar_data_member(deb, stage)
+    extract_deb_data(ctx, deb, root)
     deb.unlink()
-    extract_data_archive(ctx, data, root, stage)
-    data.unlink()
     validate_layout(root)
     return root
 
