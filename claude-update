@@ -40,7 +40,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import IO, Any
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_REPO = "snaplyze/claude-desktop-fedora"
 
 NAME = "claude-update"
@@ -63,6 +63,13 @@ MAX_TEXT_BYTES = 16 * 1024 * 1024
 MAX_DEB_BYTES = 2 * 1024 * 1024 * 1024
 MAX_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
 MAX_EXTRACT_FILES = 20_000
+
+# XDG_CURRENT_DESKTOP tokens for which Chromium's os_crypt automatically selects
+# a keyring backend (GNOME_LIBSECRET or KWALLET*). Other desktops and standalone
+# Wayland compositors fall back to plaintext unless --password-store is passed.
+CHROMIUM_KEYRING_DESKTOPS = frozenset(
+    {"GNOME", "KDE", "XFCE", "X-Cinnamon", "Unity", "Pantheon", "Deepin", "UKUI", "COSMIC"}
+)
 MAX_SELF_BYTES = 4 * 1024 * 1024
 MIN_FREE_BYTES = 1024 * 1024 * 1024
 ZSTD_TIMEOUT = 300
@@ -1774,6 +1781,63 @@ export PATH="$shim${PATH:+:$PATH}"
 case "${XDG_CURRENT_DESKTOP:-}" in
     *GNOME*) set -- --disable-features=GlobalShortcutsPortal "$@" ;;
 esac
+# Chromium's os_crypt only auto-selects a keyring on a fixed list of desktops
+# and falls back to plaintext on standalone Wayland compositors (Hyprland,
+# Sway, Niri, etc.) even when a secret service is running. Pass the matching
+# --password-store flag there unless the user passed one or opted out with
+# CLAUDE_UPDATE_NO_KEYRING_FIX=1.
+if [ -z "${CLAUDE_UPDATE_NO_KEYRING_FIX:-}" ]; then
+    case ":${XDG_CURRENT_DESKTOP:-}:" in
+        *:GNOME:*|*:KDE:*|*:XFCE:*|*:X-Cinnamon:*|*:Unity:*|*:Pantheon:*|*:Deepin:*|*:UKUI:*|*:COSMIC:*)
+            ;;
+        *)
+            has_pw_store=0
+            for _arg in "$@"; do
+                case "$_arg" in
+                    --) break ;;
+                    --password-store|--password-store=*)
+                        has_pw_store=1
+                        break
+                        ;;
+                esac
+            done
+            if [ "$has_pw_store" -eq 0 ]; then
+                pw_store=
+                if secrets_status=$(busctl --user --timeout=2 status org.freedesktop.secrets 2>/dev/null); then
+                    pw_store=gnome-libsecret
+                    _nl='
+'
+                    _rest="${secrets_status}${_nl}"
+                    while [ -n "$_rest" ]; do
+                        _line=${_rest%%"$_nl"*}
+                        _rest=${_rest#*"$_nl"}
+                        case "$_line" in
+                            Comm=kwalletd6|Exe=*/kwalletd6) pw_store=kwallet6; break ;;
+                            Comm=kwalletd5|Exe=*/kwalletd5) pw_store=kwallet5; break ;;
+                            Comm=kwalletd|Exe=*/kwalletd) pw_store=kwallet; break ;;
+                        esac
+                    done
+                elif busctl --user --timeout=2 status org.kde.kwalletd6 >/dev/null 2>&1; then
+                    pw_store=kwallet6
+                elif busctl --user --timeout=2 status org.kde.kwalletd5 >/dev/null 2>&1; then
+                    pw_store=kwallet5
+                fi
+                case "$pw_store" in
+                    kwallet6|kwallet5)
+                        kw_svc="kwalletd${pw_store#kwallet}"
+                        kw_wallets=$(busctl --user --timeout=2 call "org.kde.$kw_svc" "/modules/$kw_svc" org.kde.KWallet wallets 2>/dev/null || true)
+                        case "$kw_wallets" in
+                            "as 0"|"as 0 "*) pw_store= ;;
+                        esac
+                        ;;
+                esac
+                if [ -n "$pw_store" ]; then
+                    set -- "--password-store=$pw_store" "$@"
+                fi
+            fi
+            ;;
+    esac
+fi
 exec "$app" "$@"
 """
 
@@ -2698,6 +2762,121 @@ def cmd_cowork(ctx: Ctx, *, dry_run: bool, assume_yes: bool) -> int:
     return 0
 
 
+def _kwallet_service_from_status(stdout: str) -> str | None:
+    """Return 'kwalletd6', 'kwalletd5', or 'kwalletd' if busctl status belongs to KWallet."""
+    for line in stdout.splitlines():
+        key, sep, val = line.strip().partition("=")
+        if not sep:
+            continue
+        if key == "Comm":
+            name = val.strip()
+        elif key == "Exe":
+            name = Path(val.strip()).name
+        else:
+            continue
+        if name in {"kwalletd6", "kwalletd5", "kwalletd"}:
+            return name
+    return None
+
+
+def _detect_keyring_desktop(desktop: str) -> bool:
+    """Return True when Chromium's os_crypt auto-selects a keyring for XDG_CURRENT_DESKTOP."""
+    return bool(set(desktop.split(":")) & CHROMIUM_KEYRING_DESKTOPS)
+
+
+def _probe_keyring(
+    desktop: str, launcher_ok: bool, launcher_text: str
+) -> tuple[bool, str, str, str]:
+    """Inspect session keyring availability, lock/wallet state, and launcher integration."""
+    secrets = run_command(["busctl", "--user", "status", "org.freedesktop.secrets"], timeout=15)
+    has_secrets = secrets.returncode == 0
+    kwallet_svc = _kwallet_service_from_status(secrets.stdout) if has_secrets else None
+    if not has_secrets and secrets.returncode != 127:
+        for svc in ("kwalletd6", "kwalletd5"):
+            if run_command(["busctl", "--user", "status", f"org.kde.{svc}"], timeout=15).returncode == 0:
+                kwallet_svc = svc
+                break
+
+    if not has_secrets and kwallet_svc is None:
+        return (
+            False,
+            "",
+            "no keyring: you will have to sign in on every launch",
+            "install and unlock gnome-keyring or KWallet",
+        )
+
+    if kwallet_svc in {"kwalletd6", "kwalletd5"}:
+        wallets = run_command(
+            [
+                "busctl",
+                "--user",
+                "call",
+                f"org.kde.{kwallet_svc}",
+                f"/modules/{kwallet_svc}",
+                "org.kde.KWallet",
+                "wallets",
+            ],
+            timeout=15,
+        )
+        if wallets.returncode == 0 and wallets.stdout.strip() == "as 0":
+            return (
+                False,
+                "",
+                "KWallet has no wallet: sign-in will not be saved",
+                "create a default wallet in KWalletManager, then restart Claude",
+            )
+    elif has_secrets:
+        locked = run_command(
+            [
+                "busctl",
+                "--user",
+                "get-property",
+                "org.freedesktop.secrets",
+                "/org/freedesktop/secrets/aliases/default",
+                "org.freedesktop.Secret.Collection",
+                "Locked",
+            ],
+            timeout=15,
+        )
+        if locked.returncode == 0 and locked.stdout.strip() == "b true":
+            return (
+                False,
+                "",
+                "keyring is locked: sign-in will not be saved",
+                "unlock your login keyring (e.g. via seahorse or PAM login), then restart Claude",
+            )
+
+    store = (
+        {"kwalletd6": "kwallet6", "kwalletd5": "kwallet5", "kwalletd": "kwallet"}[kwallet_svc]
+        if kwallet_svc is not None
+        else "gnome-libsecret"
+    )
+    if not _detect_keyring_desktop(desktop):
+        if os.environ.get("CLAUDE_UPDATE_NO_KEYRING_FIX"):
+            return (
+                False,
+                "",
+                "keyring auto-selection is disabled on this desktop (CLAUDE_UPDATE_NO_KEYRING_FIX is set)",
+                f"unset CLAUDE_UPDATE_NO_KEYRING_FIX or pass --password-store={store}",
+            )
+        if not launcher_ok:
+            return (True, "keyring (sign-in is saved)", "", "")
+        if "--password-store=" not in launcher_text:
+            return (
+                False,
+                "",
+                "launcher is outdated: Chromium ignores the keyring on this desktop without --password-store",
+                f"{NAME} install --force",
+            )
+        return (
+            True,
+            "keyring (sign-in is saved; launcher sets --password-store for this desktop)",
+            "",
+            "",
+        )
+    return (True, "keyring (sign-in is saved)", "", "")
+
+
 def cmd_doctor(ctx: Ctx) -> int:
     paths = ctx.paths
     problems = 0
@@ -2711,7 +2890,8 @@ def cmd_doctor(ctx: Ctx) -> int:
             ctx.say(f"  warn  {problem}")
             ctx.say(f"        fix: {fix}")
 
-    gnome = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "")
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    gnome = "GNOME" in desktop
     ctx.say("Claude Desktop")
     current = installed_version(paths)
     probe(
@@ -2720,10 +2900,12 @@ def cmd_doctor(ctx: Ctx) -> int:
         "not installed",
         f"{NAME} install",
     )
+    launcher_text = ""
     launcher_ok = False
     if paths.launcher.is_file():
         with contextlib.suppress(OSError):
-            launcher_ok = NAME in paths.launcher.read_text(encoding="utf-8", errors="replace")
+            launcher_text = paths.launcher.read_text(encoding="utf-8", errors="replace")
+            launcher_ok = NAME in launcher_text
     probe(launcher_ok, "launcher", "launcher missing or not ours", f"{NAME} install --force")
     probe(
         str(paths.bin_dir) in os.environ.get("PATH", "").split(":"),
@@ -2742,15 +2924,7 @@ def cmd_doctor(ctx: Ctx) -> int:
     )
 
     ctx.say("Desktop")
-    probe(
-        run_command(
-            ["busctl", "--user", "status", "org.freedesktop.secrets"], timeout=15
-        ).returncode
-        == 0,
-        "keyring (sign-in is saved)",
-        "no keyring: you will have to sign in on every launch",
-        "install and unlock gnome-keyring or KWallet",
-    )
+    probe(*_probe_keyring(desktop, launcher_ok, launcher_text))
     if gnome:
         listing = run_command(["gnome-extensions", "list", "--enabled"], timeout=15).stdout
         probe(

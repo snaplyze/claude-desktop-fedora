@@ -515,10 +515,20 @@ sys.exit(2)
 
 
 class ShimTests(unittest.TestCase):
+    @staticmethod
+    def _clean_host_path() -> str:
+        # Exclude host directories that already have claude-update installed (e.g. ~/.local/bin)
+        # so shim download tests do not pick up the developer's installed CLI.
+        return os.pathsep.join(
+            d
+            for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+            if d and not (Path(d) / "claude-update").exists()
+        )
+
     def run_sh(
         self, script: str, *args: str, env: dict[str, str] | None = None, cwd: Path | None = None
     ):
-        full_env = {"PATH": os.environ["PATH"], **(env or {})}
+        full_env = {"PATH": self._clean_host_path(), **(env or {})}
         return subprocess.run(
             ["bash", str(script), *args],
             env=full_env,
@@ -675,7 +685,7 @@ for out_path, url in zip(outs, urls):
             )
             env = {
                 "HOME": str(home),
-                "PATH": f"{fakebin}:{os.environ['PATH']}",
+                "PATH": f"{fakebin}:{self._clean_host_path()}",
                 "CLAUDE_UPDATE_RELEASE_REPO": "fork/repo",
             }
             for script_name, expected_cmd in (
@@ -758,7 +768,7 @@ for out_path, url in zip(outs, urls):
                         )
                         proc = self.run_sh(
                             isolated / script_name,
-                            env={"HOME": str(home), "PATH": f"{fakebin}:{os.environ['PATH']}"},
+                            env={"HOME": str(home), "PATH": f"{fakebin}:{self._clean_host_path()}"},
                         )
                         self.assertEqual(proc.returncode, 1)
                         self.assertIn(err_needle, proc.stderr)
@@ -795,7 +805,7 @@ for out_path, url in zip(outs, urls):
             fake_id.chmod(0o755)
             proc_root = self.run_sh(
                 clone / "install.sh",
-                env={"HOME": str(home), "PATH": f"{fakebin}:{os.environ['PATH']}"},
+                env={"HOME": str(home), "PATH": f"{fakebin}:{self._clean_host_path()}"},
             )
             self.assertEqual(proc_root.returncode, 1)
             self.assertIn("not as root", proc_root.stderr)
@@ -808,7 +818,7 @@ for out_path, url in zip(outs, urls):
             proc_bad_id = self.run_sh(
                 clone / "install.sh",
                 "--dry-run",
-                env={"HOME": str(home), "PATH": f"{fakebin}:{os.environ['PATH']}"},
+                env={"HOME": str(home), "PATH": f"{fakebin}:{self._clean_host_path()}"},
             )
             self.assertEqual(proc_bad_id.returncode, 0, proc_bad_id.stderr)
             self.assertEqual(proc_bad_id.stdout.strip(), "ok: install --dry-run")

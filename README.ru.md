@@ -165,7 +165,7 @@ claude-update verify-upstream --download
 ```json
 // claude-update status --json
 {
-  "cli_version": "0.2.0",
+  "cli_version": "0.2.1",
   "installed": "18.35363.2",
   "app_path": "/home/user/.local/share/claude-desktop-fedora/versions/18.35363.2",
   "launcher": "/home/user/.local/bin/claude-desktop",
@@ -181,6 +181,7 @@ claude-update verify-upstream --download
 | Переменная | Назначение |
 | --- | --- |
 | `CLAUDE_UPDATE_NO_DARK_FIX=1` | Отключить автоматическую подсказку `GTK_THEME=Adwaita:dark` в лаунчере |
+| `CLAUDE_UPDATE_NO_KEYRING_FIX=1` | Отключить автовыбор `--password-store` на нестандартных окружениях и композиторах |
 | `CLAUDE_UPDATE_RELEASE_REPO` | Переопределить `owner/repo` для `install.sh`, `uninstall.sh` и `self-update` |
 | `CLAUDE_UPDATE_RELEASE_BASE_URL` | Переопределить базовый HTTPS URL для `install.sh`, `uninstall.sh` и `self-update` |
 
@@ -218,7 +219,7 @@ claude-update cowork             # пошаговая настройка
 
 - **Wayland и песочница:** запускается нативно под Wayland с включённой user-namespace песочницей Electron (`chrome-sandbox` распаковывается с правами `0755`, без SUID-бита).
 - **Ссылки, иконки и трей:** устанавливаются иконки `hicolor`, обработчик `claude://`, пользовательские MIME-типы (`*.mcpb`, `*.dxt`, `*.skill`), значок системного трея и чистый `xdg-open` shim для корректного открытия внешних ссылок в браузере по умолчанию.
-- **GNOME и другие окружения:** части, специфичные для GNOME, не мешают в KDE Plasma, Sway, Hyprland и других композиторах — поисковый провайдер игнорируется вне GNOME, а флаг глобальных горячих клавиш применяется только при наличии `GNOME` в `XDG_CURRENT_DESKTOP`. Автоопределение тёмной темы GTK отключается через `CLAUDE_UPDATE_NO_DARK_FIX=1`.
+- **GNOME и другие окружения:** части, специфичные для GNOME, не мешают в KDE Plasma, Sway, Hyprland и других композиторах — поисковый провайдер игнорируется вне GNOME, а флаг глобальных горячих клавиш применяется только при наличии `GNOME` в `XDG_CURRENT_DESKTOP`. На композиторах и DE вне встроенного списка Chromium лаунчер определяет активный `org.freedesktop.secrets` или KWallet и передаёт `--password-store`, чтобы `safeStorage` Electron сохранял вход вместо отката в незашифрованный режим (отключается через `CLAUDE_UPDATE_NO_KEYRING_FIX=1`). Автоопределение тёмной темы GTK отключается через `CLAUDE_UPDATE_NO_DARK_FIX=1`.
 
 ---
 

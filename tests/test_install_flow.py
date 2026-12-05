@@ -1600,7 +1600,85 @@ class DoctorTests(CliBaseTestCase):
             self._patch_system_paths(set()),
         ):
             self.assertEqual(self.main("doctor"), 0)
-        self.assertIn("warn  not installed", self.out.getvalue())
+        text = self.out.getvalue()
+        self.assertIn("warn  not installed", text)
+        self.assertIn("ok    keyring (sign-in is saved)\n", text)
+        self.assertNotIn("launcher sets --password-store", text)
+
+    def test_doctor_keyring_locked_custom_desktop_and_kwallet(self) -> None:
+        repo = MockRepo(self.tmp, cached_gpg_key("anthropic-mock"))
+        self.addCleanup(repo.close)
+        repo.publish("1.0.0")
+        self.main("install", upstream=repo.upstream())
+        all_devices = {"/dev/kvm", "/dev/vhost-vsock", "/usr/share/OVMF/OVMF_CODE.fd"}
+
+        def run_doctor(**env_extra: str) -> str:
+            self.out.truncate(0)
+            self.out.seek(0)
+            env = {
+                "PATH": f"{self.paths.bin_dir}:/usr/bin",
+                "XDG_CURRENT_DESKTOP": "umbriel",
+                "CLAUDE_UPDATE_NO_KEYRING_FIX": "",
+            }
+            env.update(env_extra)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(cli, "have", return_value=True),
+                self._patch_system_paths(all_devices),
+            ):
+                self.assertEqual(self.main("doctor"), 0)
+            return self.out.getvalue()
+
+        # Unlocked Secret Service on a non-standard desktop with updated launcher is ok.
+        ok_text = run_doctor()
+        self.assertIn(
+            "ok    keyring (sign-in is saved; launcher sets --password-store for this desktop)",
+            ok_text,
+        )
+        self.assertIn("All good.", ok_text)
+        self.assertNotIn("warn  ", ok_text)
+
+        # Locked Secret Service collection warns with an unlock hint.
+        self.tools.keyring_locked = True
+        locked_text = run_doctor(XDG_CURRENT_DESKTOP="GNOME")
+        self.assertIn("warn  keyring is locked", locked_text)
+        self.assertIn("unlock your login keyring", locked_text)
+        self.tools.keyring_locked = False
+
+        # Opting out via CLAUDE_UPDATE_NO_KEYRING_FIX on a non-standard desktop warns.
+        optout_text = run_doctor(CLAUDE_UPDATE_NO_KEYRING_FIX="1")
+        self.assertIn("warn  keyring auto-selection is disabled", optout_text)
+        self.assertIn("--password-store=gnome-libsecret", optout_text)
+
+        # Outdated launcher (missing --password-store=) on a non-standard desktop warns.
+        orig_launcher = self.paths.launcher.read_text(encoding="utf-8")
+        self.paths.launcher.write_text("#!/bin/sh\n# Written by claude-update\nexec true\n")
+        outdated_text = run_doctor()
+        self.assertIn("warn  launcher is outdated", outdated_text)
+        self.assertIn("claude-update install --force", outdated_text)
+        self.paths.launcher.write_text(orig_launcher)
+
+        # KWallet with no wallet warns; KWallet with a wallet is ok.
+        self.tools.keyring_ok = False
+        self.tools.kwallet_service = "kwalletd6"
+        self.tools.kwallet_empty = True
+        empty_kw = run_doctor()
+        self.assertIn("warn  KWallet has no wallet", empty_kw)
+
+        self.tools.kwallet_empty = False
+        ok_kw = run_doctor()
+        self.assertIn("ok    keyring (sign-in is saved", ok_kw)
+        self.assertNotIn("warn  ", ok_kw)
+        kw_optout = run_doctor(CLAUDE_UPDATE_NO_KEYRING_FIX="1")
+        self.assertIn("--password-store=kwallet6", kw_optout)
+
+        # KWallet backing org.freedesktop.secrets with no wallet also warns.
+        self.tools.keyring_ok = True
+        self.tools.keyring_status_stdout = "Comm=kwalletd6\nExe=/usr/bin/kwalletd6\n"
+        self.tools.kwallet_service = None
+        self.tools.kwallet_empty = True
+        secrets_empty_kw = run_doctor(XDG_CURRENT_DESKTOP="KDE")
+        self.assertIn("warn  KWallet has no wallet", secrets_empty_kw)
 
 
 if __name__ == "__main__":

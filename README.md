@@ -165,7 +165,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and i
 ```json
 // claude-update status --json
 {
-  "cli_version": "0.2.0",
+  "cli_version": "0.2.1",
   "installed": "18.35363.2",
   "app_path": "/home/user/.local/share/claude-desktop-fedora/versions/18.35363.2",
   "launcher": "/home/user/.local/bin/claude-desktop",
@@ -181,6 +181,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and i
 | Variable | Effect |
 | --- | --- |
 | `CLAUDE_UPDATE_NO_DARK_FIX=1` | Disable automatic `GTK_THEME=Adwaita:dark` hint in the launcher |
+| `CLAUDE_UPDATE_NO_KEYRING_FIX=1` | Disable automatic `--password-store` selection on non-standard desktops |
 | `CLAUDE_UPDATE_RELEASE_REPO` | Override `owner/repo` for `install.sh`, `uninstall.sh`, and `self-update` |
 | `CLAUDE_UPDATE_RELEASE_BASE_URL` | Override HTTPS base URL for `install.sh`, `uninstall.sh`, and `self-update` |
 
@@ -218,7 +219,7 @@ claude-update cowork             # guided setup
 
 - **Wayland & Sandbox:** launches natively on Wayland with Electron's user-namespace sandbox enabled (`chrome-sandbox` is unpacked `0755`, no setuid bit).
 - **Links, Icons & Tray:** registers hicolor icons, `claude://` URI handling, custom MIME types (`*.mcpb`, `*.dxt`, `*.skill`), system tray support, and a clean `xdg-open` shim so external links open in your default browser.
-- **GNOME & Other Desktops:** GNOME-specific pieces stay out of the way on KDE Plasma, Sway, Hyprland, and other compositors — the search provider is ignored outside GNOME, and the global-shortcut flag is only applied when `XDG_CURRENT_DESKTOP` contains `GNOME`. Automatic dark GTK theme detection can be disabled via `CLAUDE_UPDATE_NO_DARK_FIX=1`.
+- **GNOME & Other Desktops:** GNOME-specific pieces stay out of the way on KDE Plasma, Sway, Hyprland, and other compositors — the search provider is ignored outside GNOME, and the global-shortcut flag is only applied when `XDG_CURRENT_DESKTOP` contains `GNOME`. On compositors and desktops outside Chromium's built-in keyring list, the launcher detects an active `org.freedesktop.secrets` or KWallet daemon and passes `--password-store` so Electron's `safeStorage` persists sign-in instead of falling back to plaintext (disable with `CLAUDE_UPDATE_NO_KEYRING_FIX=1`). Automatic dark GTK theme detection can be disabled via `CLAUDE_UPDATE_NO_DARK_FIX=1`.
 
 ---
 

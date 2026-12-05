@@ -7,6 +7,21 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-06
+
+### Fixed
+
+- Pass `--password-store=gnome-libsecret` (or `kwallet6`/`kwallet5` when KWallet
+  is active with a wallet) from the `claude-desktop` launcher on desktops and
+  standalone Wayland compositors that Chromium's `os_crypt` does not recognize
+  automatically (such as Hyprland, Sway, Niri, MATE, LXQt, or custom
+  compositors), unless `--password-store` is already passed or
+  `CLAUDE_UPDATE_NO_KEYRING_FIX=1` is set.
+- Extend `claude-update doctor` to detect locked Secret Service default
+  collections, KWallet backends with no created wallet, disabled keyring
+  auto-selection (`CLAUDE_UPDATE_NO_KEYRING_FIX=1`), and outdated launchers on
+  non-standard `XDG_CURRENT_DESKTOP` sessions.
+
 ## [0.2.0] - 2026-12-05
 
 ### Changed

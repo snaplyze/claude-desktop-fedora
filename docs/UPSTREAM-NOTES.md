@@ -190,3 +190,42 @@ package layout ok
   mime type: present
   GNOME search provider: present
 ```
+
+## e) Electron `safeStorage` / Linux keyring behavior (`claude-desktop 18.35363.2`)
+
+Measured on: 2026-12-06 (Fedora 45, `x86_64`, `XDG_CURRENT_DESKTOP=umbriel`,
+`gnome-keyring-51.1-1.fc45`, `libsecret-0.21.8.2-2.fc45`, unlocked default
+collection at `/org/freedesktop/secrets/aliases/default`).
+
+Observed facts:
+
+- The bundled Electron binary (`usr/lib/claude-desktop/claude-desktop`) links
+  `libsecret-1.so.0` dynamically and compiles Chromium's `os_crypt` backend
+  selector (`components/os_crypt/sync/key_storage_util_linux.cc`), accepting
+  `--password-store=gnome-libsecret`, `kwallet`, `kwallet5`, `kwallet6`, and
+  `basic`.
+- On desktops outside Chromium's built-in `XDG_CURRENT_DESKTOP` allowlist
+  (`GNOME`, `KDE`, `XFCE`, `X-Cinnamon`, `Unity`, `Pantheon`, `Deepin`, `UKUI`,
+  `COSMIC`), `os_crypt` does not probe `org.freedesktop.secrets` and falls back
+  to `basic_text` even when `gnome-keyring-daemon` is running and unlocked.
+- In `~/.config/Claude/logs/main.log`, Claude Desktop logs:
+  `[warn] [safeStorage] isEncryptionAvailable=false on linux at startup (backend=basic_text) — session will not persist; app secrets fall back to plaintext`
+  and displays an in-app warning banner instructing the user to install and
+  unlock GNOME Keyring.
+- Inside `resources/app.asar`, Claude Desktop accepts the storage backends
+  `macos_keychain`, `gnome_libsecret`, `kwallet`, `kwallet5`, and `kwallet6`,
+  preserves `--password-store=[a-z0-9-]+` across internal relaunches, and on
+  `KDE` checks `org.kde.kwalletd{6,5}` `wallets` (forcing `--password-store=basic`
+  if `as 0` so Chromium's cookie-encryption init does not block on a wallet
+  creation dialog).
+
+Resolution:
+
+- The generated `claude-desktop` launcher now inspects active D-Bus keyring
+  services (`org.freedesktop.secrets` and `org.kde.kwalletd{6,5}`) when
+  `XDG_CURRENT_DESKTOP` is outside Chromium's allowlist, skipping empty KWallet
+  instances (`as 0`) and respecting user-supplied `--password-store` flags or
+  `CLAUDE_UPDATE_NO_KEYRING_FIX=1`.
+- `claude-update doctor` now checks lock/wallet state and warns when an
+  outdated launcher or `CLAUDE_UPDATE_NO_KEYRING_FIX=1` prevents keyring use on
+  non-standard desktops.
