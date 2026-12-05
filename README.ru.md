@@ -18,7 +18,7 @@
 [![CodeQL](https://img.shields.io/github/actions/workflow/status/snaplyze/claude-desktop-fedora/codeql.yml?branch=main&style=flat-square&label=CodeQL)](https://github.com/snaplyze/claude-desktop-fedora/actions/workflows/codeql.yml)
 [![Fedora Workstation & Atomic](https://img.shields.io/badge/Fedora-Workstation%20%26%20Atomic-3C6EB4?style=flat-square&logo=fedora&logoColor=white)](#fedora-atomic-и-cowork)
 [![Pinned OpenPGP](https://img.shields.io/badge/verified-Pinned%20OpenPGP-2EA043?style=flat-square)](#безопасность-и-цепочка-доверия)
-[![Python 3.10–3.14 stdlib](https://img.shields.io/badge/Python-3.10%E2%80%933.14%20stdlib-3776AB?style=flat-square&logo=python&logoColor=white)](#разработка-и-проверки)
+[![Python 3.10–3.15 stdlib](https://img.shields.io/badge/Python-3.10%E2%80%933.15%20stdlib-3776AB?style=flat-square&logo=python&logoColor=white)](#разработка-и-проверки)
 [![MIT License](https://img.shields.io/badge/license-MIT-6E7681?style=flat-square)](LICENSE)
 
 [Быстрый старт](#быстрый-старт) · [Возможности](#возможности) · [Безопасность](#безопасность-и-цепочка-доверия) · [Справочник CLI](#справочник-cli) · [Обновления](#автоматические-обновления) · [Fedora Atomic и Cowork](#fedora-atomic-и-cowork) · [Рабочий стол](#интеграция-с-рабочим-столом) · [Удаление](#удаление)
@@ -241,7 +241,7 @@ claude-update uninstall --self
 
 ## Разработка и проверки
 
-- **Офлайн-набор тестов:** 121 юнит- и интеграционный тест на локальном мок-репозитории APT с одноразовой Ed25519-подписью на `127.0.0.1` под Python `3.10`–`3.14` ([ci.yml](.github/workflows/ci.yml)).
+- **Офлайн-набор тестов:** юнит- и интеграционные тесты на локальном мок-репозитории APT с одноразовой Ed25519-подписью на `127.0.0.1` под Python `3.10`–`3.15` ([ci.yml](.github/workflows/ci.yml)).
 - **Статический анализ и линтеры:** `ruff`, `shellcheck`, `bash -n`, а также GitHub CodeQL для Python и GitHub Actions ([codeql.yml](.github/workflows/codeql.yml)).
 - **Еженедельный мониторинг upstream:** workflow по расписанию запускает `claude-update verify-upstream --download` против `downloads.claude.ai`, чтобы заранее выявлять изменения формата пакетов ([upstream-smoke-test.yml](.github/workflows/upstream-smoke-test.yml)).
 

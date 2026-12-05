@@ -22,6 +22,11 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - Resolve `/releases/latest` via `HEAD` (`curl -fsSLI` / `HttpSession.resolve_redirect`)
   in `install.sh`, `uninstall.sh`, and `claude-update self-update`, and download
   `SHA256SUMS` first in `self-update` so no-op runs make only a single request.
+- Expand CI and Release testing to Python `3.10`–`3.15`, ship `uninstall.sh` in
+  release assets and `SHA256SUMS`, build release notes from the newest dated
+  `CHANGELOG.md` section, make release publishing idempotent with SemVer-based
+  `--latest`, mark `claude-update` executable (`100755`), and add `arm64` +
+  isolated `XDG_*` + dynamic summary fencing to the upstream smoke test.
 
 ### Fixed
 

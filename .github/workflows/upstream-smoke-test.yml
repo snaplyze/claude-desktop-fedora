@@ -20,11 +20,19 @@ concurrency:
 
 jobs:
   smoke-test:
-    name: Anthropic repository still matches what claude-update expects
-    runs-on: ubuntu-latest
+    name: Upstream layout (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,7 +42,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
       - name: Verify the signed index and the package layout
         id: smoke
@@ -42,6 +50,7 @@ jobs:
           INDEX_ONLY: ${{ inputs.index_only }}
         run: |
           set -o pipefail
+          unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
           export HOME="${RUNNER_TEMP}/home"
           mkdir -p "$HOME"
           args=()
@@ -54,15 +63,30 @@ jobs:
         if: always()
         env:
           SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          SMOKE_ARCH: ${{ matrix.arch }}
+          SMOKE_OUTPUT: ${{ runner.temp }}/smoke-output.txt
         run: |
-          {
-            echo "## Upstream Smoke Test"
-            echo ""
-            echo "- **Outcome:** \`${SMOKE_OUTCOME}\`"
-            echo ""
-            if [[ -s "${RUNNER_TEMP}/smoke-output.txt" ]]; then
-              echo '~~~~text'
-              cat "${RUNNER_TEMP}/smoke-output.txt"
-              echo '~~~~'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          outcome = os.environ["SMOKE_OUTCOME"]
+          arch = os.environ["SMOKE_ARCH"]
+          output_path = Path(os.environ["SMOKE_OUTPUT"])
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+          lines = [
+              f"## Upstream Smoke Test ({arch})",
+              "",
+              f"- **Outcome:** `{outcome}`",
+              "",
+          ]
+          if output_path.is_file() and output_path.stat().st_size > 0:
+              text = output_path.read_text(encoding="utf-8", errors="replace").rstrip("\n")
+              runs = [len(m.group(0)) for m in re.finditer(r"~+", text)]
+              fence = "~" * max(4, (max(runs) + 1) if runs else 4)
+              lines.extend([f"{fence}text", text, fence, ""])
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY

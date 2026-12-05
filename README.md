@@ -18,7 +18,7 @@
 [![CodeQL](https://img.shields.io/github/actions/workflow/status/snaplyze/claude-desktop-fedora/codeql.yml?branch=main&style=flat-square&label=CodeQL)](https://github.com/snaplyze/claude-desktop-fedora/actions/workflows/codeql.yml)
 [![Fedora Workstation & Atomic](https://img.shields.io/badge/Fedora-Workstation%20%26%20Atomic-3C6EB4?style=flat-square&logo=fedora&logoColor=white)](#fedora-atomic-and-cowork)
 [![Pinned OpenPGP](https://img.shields.io/badge/verified-Pinned%20OpenPGP-2EA043?style=flat-square)](#security-and-trust-chain)
-[![Python 3.10–3.14 stdlib](https://img.shields.io/badge/Python-3.10%E2%80%933.14%20stdlib-3776AB?style=flat-square&logo=python&logoColor=white)](#development-and-verification)
+[![Python 3.10–3.15 stdlib](https://img.shields.io/badge/Python-3.10%E2%80%933.15%20stdlib-3776AB?style=flat-square&logo=python&logoColor=white)](#development-and-verification)
 [![MIT License](https://img.shields.io/badge/license-MIT-6E7681?style=flat-square)](LICENSE)
 
 [Quick Start](#quick-start) · [Highlights](#highlights) · [Security & Trust Chain](#security-and-trust-chain) · [CLI Reference](#cli-reference) · [Updates](#automatic-updates) · [Fedora Atomic & Cowork](#fedora-atomic-and-cowork) · [Desktop](#desktop-integration) · [Uninstall](#uninstall)
@@ -241,7 +241,7 @@ claude-update uninstall --self
 
 ## Development and Verification
 
-- **Offline test suite:** 121 unit and integration tests running against a real Ed25519-signed mock APT repository on `127.0.0.1` across Python `3.10`–`3.14` ([ci.yml](.github/workflows/ci.yml)).
+- **Offline test suite:** comprehensive unit and integration tests running against a real Ed25519-signed mock APT repository on `127.0.0.1` across Python `3.10`–`3.15` ([ci.yml](.github/workflows/ci.yml)).
 - **Static analysis & linting:** `ruff`, `shellcheck`, `bash -n`, and GitHub CodeQL for Python and GitHub Actions ([codeql.yml](.github/workflows/codeql.yml)).
 - **Live upstream monitor:** weekly scheduled workflow running `claude-update verify-upstream --download` against `downloads.claude.ai` to catch upstream layout changes early ([upstream-smoke-test.yml](.github/workflows/upstream-smoke-test.yml)).
 
