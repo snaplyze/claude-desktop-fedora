@@ -97,6 +97,11 @@ class InstallTests(RepoTestCase):
         self.main("install", "--no-timer")
         self.assertFalse(self.tools.ran("systemctl", "--user", "enable"))
         self.assertFalse((self.paths.unit_dir / "claude-update.timer").exists())
+        self.assertFalse(cli.load_config(self.paths)["timer"])
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(self.main("status", "--json"), 0)
+        self.assertIs(json.loads(self.out.getvalue())["timer_configured"], False)
 
     def test_second_install_is_a_noop(self) -> None:
         self.repo.publish("1.0.0")
@@ -168,6 +173,112 @@ class InstallTests(RepoTestCase):
         self.assertIn("would install Claude Desktop 1.0.0", self.out.getvalue())
         self.assertFalse(self.paths.app_root.exists())
         self.assertFalse(self.paths.launcher.exists())
+        self.assertFalse(self.paths.state_dir.exists())
+
+    def test_running_detection_canonicalizes_symlinked_home(self) -> None:
+        real_home = self.tmp / "var-home"
+        real_home.mkdir()
+        home_link = self.tmp / "home-link"
+        os.symlink(real_home, home_link)
+        paths = cli.Paths(
+            home=home_link,
+            data_home=home_link / ".local/share",
+            config_home=home_link / ".config",
+            state_home=home_link / ".local/state",
+        )
+        ver_dir = real_home / ".local/share/claude-desktop-fedora/versions/1.0.0"
+        ver_dir.mkdir(parents=True)
+        canon_exe = str((ver_dir / "claude-desktop").resolve())
+        real_readlink = os.readlink
+
+        def fake_readlink(path, *args, **kwargs):
+            if str(path) == "/proc/4242/exe":
+                return canon_exe
+            return real_readlink(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(cli.os, "listdir", return_value=["4242", "self"]),
+            mock.patch.object(cli.os, "readlink", side_effect=fake_readlink),
+        ):
+            self.assertEqual(cli.running_pids(paths), [4242])
+            self.assertEqual(cli.running_version_dirs(paths), {"1.0.0"})
+
+    def test_activate_rolls_back_on_rename_and_integration_failure(self) -> None:
+        self.repo.publish("1.0.0")
+        self.assertEqual(self.main("install"), 0)
+        (self.paths.versions_dir / "1.0.0" / "marker.txt").write_text("original")
+
+        # 1) Failure in os.rename(root / APP_SUBDIR, target) must restore backup.
+        real_rename = os.rename
+        calls = 0
+
+        def fail_second_rename(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated rename failure")
+            return real_rename(src, dst)
+
+        with (
+            mock.patch.object(cli.os, "rename", side_effect=fail_second_rename),
+            self.assertRaises(OSError),
+        ):
+            self.main("install", "--force")
+        self.assertEqual((self.paths.current / "marker.txt").read_text(), "original")
+        self.assertEqual(cli.installed_version(self.paths), "1.0.0")
+
+        # 2) Failure inside install_integration must also restore old version.
+        with mock.patch.object(cli, "install_integration", side_effect=cli.UpdateError("boom")):
+            self.assertEqual(self.main("install", "--force"), 1)
+        self.assertEqual((self.paths.current / "marker.txt").read_text(), "original")
+        self.assertEqual(cli.installed_version(self.paths), "1.0.0")
+
+    def test_force_reinstall_keeps_running_version_backup_until_next_prune(self) -> None:
+        self.repo.publish("1.0.0")
+        self.assertEqual(self.main("install"), 0)
+        with mock.patch.object(cli, "running_version_dirs", return_value={"1.0.0"}):
+            self.assertEqual(self.main("install", "--force"), 0, self.err.getvalue())
+        backups = [p for p in self.paths.versions_dir.iterdir() if p.name.startswith(".old-")]
+        self.assertEqual(len(backups), 1)
+        self.assertTrue((backups[0] / "claude-desktop").is_file())
+        # Once the old process is no longer running, next update prunes the backup.
+        self.repo.publish("1.1.0")
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        backups_after = [p for p in self.paths.versions_dir.iterdir() if p.name.startswith(".old-")]
+        self.assertEqual(backups_after, [])
+
+    def test_upgrade_removes_obsolete_integration_files(self) -> None:
+        files_v1 = default_files("1.0.0")
+        files_v1["usr/share/icons/hicolor/128x128/apps/obsolete.png"] = b"\x89PNG old"
+        self.repo.publish("1.0.0", files=files_v1)
+        self.assertEqual(self.main("install"), 0)
+        obsolete = self.paths.icons_dir / "128x128/apps/obsolete.png"
+        self.assertTrue(obsolete.is_file())
+
+        # Inject a traversal entry, a symlink-dir escape, and a non-canonical path
+        # pointing to the launcher — none of them may delete outside $HOME or delete
+        # the freshly installed launcher.
+        outside = self.tmp / "outside-victim.txt"
+        outside.write_text("keep")
+        escape_link = self.paths.home / "escape-dir"
+        os.symlink(self.tmp, escape_link)
+        manifest = json.loads(self.paths.manifest.read_text())
+        manifest["files"].extend(
+            [
+                f"{self.paths.home}/../outside-victim.txt",
+                str(escape_link / "outside-victim.txt"),
+                f"{self.paths.home}/.local/share/../bin/claude-desktop",
+            ]
+        )
+        self.paths.manifest.write_text(json.dumps(manifest))
+
+        self.repo.publish("1.1.0")
+        self.assertEqual(self.main("update"), 0)
+        self.assertFalse(obsolete.exists())
+        self.assertTrue(outside.exists())
+        self.assertTrue(self.paths.launcher.is_file())
+        manifest_after = json.loads(self.paths.manifest.read_text())
+        self.assertNotIn(str(obsolete), manifest_after["files"])
 
     def test_refuses_to_run_as_root(self) -> None:
         self.repo.publish("1.0.0")
@@ -430,12 +541,31 @@ class CheckAndStatusTests(RepoTestCase):
 
     def test_verify_upstream_with_download(self) -> None:
         self.repo.publish("1.0.0")
-        self.assertEqual(self.main("verify-upstream", "--download"), 0, self.err.getvalue())
+        unrelated_cache = self.tmp / "env-cache"
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(unrelated_cache)}):
+            self.assertEqual(self.main("verify-upstream", "--download"), 0, self.err.getvalue())
         text = self.out.getvalue()
         self.assertIn("signed index ok: claude-desktop 1.0.0", text)
         self.assertIn("package layout ok", text)
         self.assertIn("GNOME search provider: present", text)
         self.assertFalse(self.paths.launcher.exists())
+        self.assertFalse(self.paths.app_root.exists())
+        self.assertFalse(unrelated_cache.exists())
+
+    def test_installed_version_rejects_empty_and_status_reports_running_pids(self) -> None:
+        self.repo.publish("1.0.0")
+        self.main("install")
+        manifest = json.loads(self.paths.manifest.read_text())
+        manifest["version"] = ""
+        self.paths.manifest.write_text(json.dumps(manifest))
+        self.assertIsNone(cli.installed_version(self.paths))
+        self.out.truncate(0)
+        self.out.seek(0)
+        with mock.patch.object(cli, "running_pids", return_value=[777]):
+            self.assertEqual(self.main("status", "--json"), 0)
+        data = json.loads(self.out.getvalue())
+        self.assertIsNone(data["installed"])
+        self.assertEqual(data["running_pids"], [777])
 
 
 class BackgroundCheckTests(RepoTestCase):
@@ -529,11 +659,65 @@ class BackgroundCheckTests(RepoTestCase):
         self.assertIn("update failed", self.notifications()[-1][-2])
 
     def test_auto_update_installs(self) -> None:
-        with mock.patch.object(cli, "have", return_value=True):
+        marker = self.paths.state_dir / "notified"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1.1.0\n")
+        with (
+            mock.patch.object(cli, "have", return_value=True),
+            mock.patch.object(cli, "fetch_latest", wraps=cli.fetch_latest) as fetch_spy,
+        ):
             self.assertEqual(self.main("config", "--auto-update", "on"), 0)
             self.assertEqual(self.main("background-check"), 0, self.err.getvalue())
+        self.assertEqual(fetch_spy.call_count, 1)
         self.assertEqual(cli.installed_version(self.paths), "1.1.0")
+        self.assertFalse(marker.exists())
         self.assertIn("updated to 1.1.0", self.notifications()[0][-2])
+
+    def test_no_spurious_notification_on_noop_in_auto_update_and_notify_wait(self) -> None:
+        # Simulate another process installing 1.1.0 after notify/check saw it.
+        self.main("update")
+        self.tools.calls.clear()
+        self.tools.notify_stdout = "update\n"
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("_notify-wait", "1.1.0"), 0)
+        # Only the initial prompt notification; NO "updated to ..." notification.
+        self.assertEqual(len(self.notifications()), 1)
+        self.assertIn("-A", self.notifications()[0])
+
+        # Also verify auto_update skips notify if _install returns None (no-op race).
+        self.tools.calls.clear()
+        self.main("config", "--auto-update", "on")
+        self.repo.publish("1.2.0")
+        with (
+            mock.patch.object(cli, "have", return_value=True),
+            mock.patch.object(cli, "_install", return_value=None),
+        ):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.notifications(), [])
+
+    def test_background_check_rechecks_state_under_lock_and_respects_lock(self) -> None:
+        # Lock held -> notify-only background-check fails cleanly.
+        with cli.locked(self.paths):
+            self.assertEqual(self.main("background-check"), 1)
+        self.assertIn("already running", self.err.getvalue())
+
+        # Concurrent update completing during fetch_latest -> no stale notification.
+        real_fetch = cli.fetch_latest
+
+        def fetch_then_update(ctx):
+            pkg = real_fetch(ctx)
+            self.main("update")
+            self.tools.calls.clear()
+            return pkg
+
+        with (
+            mock.patch.object(cli, "have", return_value=True),
+            mock.patch.object(cli, "fetch_latest", side_effect=fetch_then_update),
+        ):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.transient_notifies(), [])
+        self.assertEqual(self.notifications(), [])
+        self.assertFalse((self.paths.state_dir / "notified").exists())
 
     def test_nothing_to_do_when_current(self) -> None:
         self.main("install")  # no-op
@@ -599,8 +783,16 @@ class UninstallTests(RepoTestCase):
     def test_manifest_paths_outside_home_are_never_removed(self) -> None:
         victim = self.tmp / "outside.txt"
         victim.write_text("keep me")
+        escape_link = self.paths.home / "escape-dir"
+        os.symlink(self.tmp, escape_link)
         manifest = json.loads(self.paths.manifest.read_text())
-        manifest["files"].append(str(victim))
+        manifest["files"].extend(
+            [
+                str(victim),
+                f"{self.paths.home}/../outside.txt",
+                str(escape_link / "outside.txt"),
+            ]
+        )
         self.paths.manifest.write_text(json.dumps(manifest))
         self.main("uninstall", "-y")
         self.assertTrue(victim.exists())
@@ -615,6 +807,46 @@ class UninstallTests(RepoTestCase):
         self.main("uninstall", "-y")
         self.assertEqual(self.main("uninstall", "-y"), 0)
         self.assertIn("not installed", self.out.getvalue())
+
+    def test_uninstall_self_works_after_app_already_removed(self) -> None:
+        self.assertEqual(self.main("uninstall", "-y"), 0)
+        self.assertTrue(self.paths.cli.exists())
+        self.assertEqual(self.main("uninstall", "-y", "--self"), 0, self.err.getvalue())
+        self.assertFalse(self.paths.cli.exists())
+        self.assertFalse(self.paths.state_dir.exists())
+
+    def test_uninstall_respects_lock_stops_notify_unit_and_handles_corrupt_manifest(self) -> None:
+        with cli.locked(self.paths):
+            self.assertEqual(self.main("uninstall", "-y"), 1)
+        self.assertIn("already running", self.err.getvalue())
+        self.assertTrue(self.paths.app_root.exists())
+
+        self.err.truncate(0)
+        self.err.seek(0)
+        self.paths.manifest.write_text('{"version": "1.0.0", "files": null}')
+        self.assertEqual(self.main("uninstall", "-y"), 0, self.err.getvalue())
+        self.assertIn("invalid", self.err.getvalue())
+        self.assertTrue(
+            self.tools.ran("systemctl", "--user", "stop", f"{cli.NOTIFY_UNIT}.service")
+        )
+        self.assertFalse(self.paths.app_root.exists())
+        self.assertFalse(self.paths.state_dir.exists())
+
+    def test_uninstall_rechecks_running_pids_after_confirm(self) -> None:
+        calls = 0
+
+        def pids_started_during_prompt(_paths):
+            nonlocal calls
+            calls += 1
+            return [] if calls == 1 else [999]
+
+        with (
+            mock.patch.object(cli, "running_pids", side_effect=pids_started_during_prompt),
+            mock.patch.object(cli, "confirm", return_value=True),
+        ):
+            self.assertEqual(self.main("uninstall"), 1)
+        self.assertIn("is running", self.err.getvalue())
+        self.assertTrue(self.paths.app_root.exists())
 
 
 class TimerAndConfigTests(CliBaseTestCase):
@@ -636,12 +868,28 @@ class TimerAndConfigTests(CliBaseTestCase):
     def test_config_roundtrip_and_garbage(self) -> None:
         self.assertEqual(self.main("config"), 0)
         self.assertIn("auto-update: off", self.out.getvalue())
+        self.paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.config_file.write_text('{"auto_update": false, "timer": true, "custom_key": 42}')
         self.main("config", "--auto-update", "on")
         self.assertTrue(cli.load_config(self.paths)["auto_update"])
+        raw = json.loads(self.paths.config_file.read_text())
+        self.assertEqual(raw["custom_key"], 42)
         self.paths.config_file.write_text('{"auto_update": "yes", "timer": 5}')
         self.assertEqual(cli.load_config(self.paths), cli.DEFAULT_CONFIG)
         self.paths.config_file.write_text("not json")
         self.assertEqual(cli.load_config(self.paths), cli.DEFAULT_CONFIG)
+        self.err.truncate(0)
+        self.err.seek(0)
+        self.assertEqual(self.main("config"), 0)
+        self.assertIn("warning:", self.err.getvalue())
+        self.paths.config_file.write_bytes(b"\xff\xfe")
+        self.err.truncate(0)
+        self.err.seek(0)
+        self.assertEqual(self.main("config"), 0)
+        self.assertIn("warning:", self.err.getvalue())
+        with cli.locked(self.paths):
+            self.assertEqual(self.main("config", "--auto-update", "off"), 1)
+            self.assertEqual(self.main("timer", "disable"), 1)
 
 
 class CoworkTests(CliBaseTestCase):

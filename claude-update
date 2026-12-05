@@ -17,6 +17,7 @@ import os
 import platform
 import pwd
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -108,6 +109,7 @@ class Paths:
     data_home: Path
     config_home: Path
     state_home: Path
+    cache_home: Path | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Paths:
@@ -123,7 +125,12 @@ class Paths:
             data_home=xdg("XDG_DATA_HOME", ".local/share"),
             config_home=xdg("XDG_CONFIG_HOME", ".config"),
             state_home=xdg("XDG_STATE_HOME", ".local/state"),
+            cache_home=xdg("XDG_CACHE_HOME", ".cache"),
         )
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.cache_home if self.cache_home is not None else self.home / ".cache"
 
     @property
     def bin_dir(self) -> Path:
@@ -1049,13 +1056,14 @@ def read_manifest(paths: Paths) -> dict[str, Any] | None:
 
 def installed_version(paths: Paths) -> str | None:
     manifest = read_manifest(paths)
-    if manifest and isinstance(manifest.get("version"), str) and paths.current.is_dir():
-        return manifest["version"]
+    version = manifest.get("version") if manifest else None
+    if isinstance(version, str) and VERSION_RE.match(version) and paths.current.is_dir():
+        return version
     return None
 
 
 def _running_entries(paths: Paths) -> list[tuple[int, str]]:
-    root = str(paths.app_root) + os.sep
+    root = str(paths.app_root.resolve()) + os.sep
     entries: list[tuple[int, str]] = []
     try:
         proc_entries = os.listdir("/proc")
@@ -1078,7 +1086,7 @@ def running_pids(paths: Paths) -> list[int]:
 
 
 def running_version_dirs(paths: Paths) -> set[str]:
-    prefix = str(paths.versions_dir) + os.sep
+    prefix = str(paths.versions_dir.resolve()) + os.sep
     dirs: set[str] = set()
     for _, exe in _running_entries(paths):
         if exe.startswith(prefix):
@@ -1088,21 +1096,90 @@ def running_version_dirs(paths: Paths) -> set[str]:
     return dirs
 
 
-def load_config(paths: Paths) -> dict[str, Any]:
-    config = dict(DEFAULT_CONFIG)
+def _read_raw_config(paths: Paths, *, ctx: Ctx | None = None) -> dict[str, Any]:
     try:
-        data = json.loads(paths.config_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return config
-    if isinstance(data, dict):
-        for key, default in DEFAULT_CONFIG.items():
-            if isinstance(data.get(key), type(default)):
-                config[key] = data[key]
+        text = paths.config_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as exc:
+        if ctx is not None:
+            ctx.warn(f"could not read {paths.config_file}: {exc}; using defaults")
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        if ctx is not None:
+            ctx.warn(f"invalid JSON in {paths.config_file}: {exc}; using defaults")
+        return {}
+    if not isinstance(data, dict):
+        if ctx is not None:
+            ctx.warn(f"invalid config in {paths.config_file}: expected JSON object; using defaults")
+        return {}
+    return data
+
+
+def load_config(paths: Paths, *, ctx: Ctx | None = None) -> dict[str, Any]:
+    config = dict(DEFAULT_CONFIG)
+    data = _read_raw_config(paths, ctx=ctx)
+    for key, default in DEFAULT_CONFIG.items():
+        if isinstance(data.get(key), type(default)):
+            config[key] = data[key]
     return config
 
 
 def save_config(paths: Paths, config: dict[str, Any]) -> None:
     write_file_atomic(paths.config_file, json.dumps(config, indent=2) + "\n", 0o600)
+
+
+def _update_config(ctx: Ctx, updates: dict[str, Any]) -> dict[str, Any]:
+    """Merge updates into config.json, preserving unknown keys. Caller holds lock."""
+    raw = _read_raw_config(ctx.paths, ctx=ctx)
+    merged = dict(raw)
+    for key, default in DEFAULT_CONFIG.items():
+        if not isinstance(merged.get(key), type(default)):
+            merged[key] = default
+    merged.update(updates)
+    save_config(ctx.paths, merged)
+    return {key: merged[key] for key in DEFAULT_CONFIG}
+
+
+def _canonical_home_file(path: Path, home_real: Path) -> Path | None:
+    """Return canonical parent + filename if path stays inside home_real, else None."""
+    if (
+        not path.is_absolute()
+        or ".." in path.parts
+        or path.name in ("", ".", "..")
+        or "\x00" in str(path)
+    ):
+        return None
+    try:
+        parent_real = path.parent.resolve()
+    except (OSError, ValueError):
+        return None
+    if home_real not in (parent_real, *parent_real.parents):
+        return None
+    return parent_real / path.name
+
+
+def _manifest_home_files(
+    paths: Paths, manifest: dict[str, Any] | None, *, ctx: Ctx | None = None
+) -> list[Path]:
+    if manifest is None or "files" not in manifest:
+        return []
+    raw_files = manifest["files"]
+    if not isinstance(raw_files, list):
+        if ctx is not None:
+            ctx.warn("manifest.json has an invalid 'files' entry; skipping integration file list")
+        return []
+    home_real = paths.home.resolve()
+    safe: list[Path] = []
+    for item in raw_files:
+        if not isinstance(item, str):
+            continue
+        canon = _canonical_home_file(Path(item), home_real)
+        if canon is not None:
+            safe.append(canon)
+    return safe
 
 
 def version_dirname(version: str) -> str:
@@ -1305,6 +1382,7 @@ def timer_enable(ctx: Ctx) -> bool:
 
 def timer_disable(ctx: Ctx) -> None:
     run_command(["systemctl", "--user", "disable", "--now", f"{NAME}.timer"], timeout=30)
+    run_command(["systemctl", "--user", "stop", f"{NOTIFY_UNIT}.service"], timeout=15)
     for suffix in ("service", "timer"):
         with contextlib.suppress(FileNotFoundError):
             (ctx.paths.unit_dir / f"{NAME}.{suffix}").unlink()
@@ -1386,6 +1464,94 @@ def notify_update(ctx: Ctx, version: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _install(
+    ctx: Ctx,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    no_timer: bool = False,
+    update_only: bool = False,
+    pkg: DebPackage | None = None,
+) -> str | None:
+    """Install or update Claude Desktop. Returns installed version, or None on no-op/dry-run."""
+    paths = ctx.paths
+    if os.geteuid() == 0:
+        raise UpdateError("run this as your normal user, not as root")
+    guard = contextlib.nullcontext() if dry_run else locked(paths)
+    with guard:
+        current = installed_version(paths)
+        if update_only and current is None:
+            raise UpdateError(f"Claude Desktop is not installed; run: {NAME} install")
+        if pkg is None:
+            ctx.log("checking Anthropic's signed repository")
+            pkg = fetch_latest(ctx)
+
+        if current == pkg.version and not force:
+            ctx.log(f"already up to date ({current})")
+            return None
+        if current and not force and compare_versions(pkg.version, current) < 0:
+            raise UpdateError(
+                f"the index offers {pkg.version}, which is older than the installed {current}; "
+                "use --force to downgrade"
+            )
+        if dry_run:
+            ctx.log(f"would install Claude Desktop {pkg.version} (installed: {current or 'none'})")
+            return None
+
+        paths.app_root.mkdir(parents=True, exist_ok=True)
+        check_free_space(paths.app_root)
+        for stale in paths.app_root.glob(".staging-*"):
+            shutil.rmtree(stale, ignore_errors=True)
+        previous = read_manifest(paths) or {}
+        old_files = _manifest_home_files(paths, previous, ctx=ctx)
+        stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths.app_root))
+        try:
+            root = stage_package(ctx, pkg, stage)
+            files, kept_backup = activate(ctx, root, pkg.version)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+        new_dir = version_dirname(pkg.version)
+        prev_current = previous.get("current_dir")
+        if isinstance(prev_current, str) and prev_current != new_dir:
+            previous_dir: str | None = prev_current
+        else:
+            old_prev = previous.get("previous_dir")
+            previous_dir = old_prev if isinstance(old_prev, str) and old_prev != new_dir else None
+        write_manifest(paths, pkg.version, files, previous_dir=previous_dir)
+        home_real = paths.home.resolve()
+        new_file_set = {
+            canon for f in files if (canon := _canonical_home_file(f, home_real)) is not None
+        }
+        for obsolete in old_files:
+            if obsolete not in new_file_set:
+                with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+                    obsolete.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            (paths.state_dir / "notified").unlink()
+
+        keep = {new_dir} | running_version_dirs(paths)
+        if previous_dir is not None:
+            keep.add(previous_dir)
+        if kept_backup is not None:
+            keep.add(kept_backup)
+        prune_versions(paths, keep)
+        refresh_desktop_caches(paths)
+        install_self(paths)
+
+        ctx.log(f"installed Claude Desktop {pkg.version}")
+        if current is None:
+            if no_timer:
+                _update_config(ctx, {"timer": False})
+            elif load_config(paths, ctx=ctx)["timer"] and timer_enable(ctx):
+                ctx.log(f"background update checks are on ({NAME} timer status)")
+        if running_pids(paths):
+            ctx.say("Claude is running: restart it to use the new version.")
+        if str(paths.bin_dir) not in os.environ.get("PATH", "").split(":"):
+            ctx.say(f'Add {paths.bin_dir} to your PATH:  export PATH="$HOME/.local/bin:$PATH"')
+        return pkg.version
+
+
 def cmd_install(
     ctx: Ctx,
     *,
@@ -1394,87 +1560,41 @@ def cmd_install(
     no_timer: bool = False,
     update_only: bool = False,
 ) -> int:
-    paths = ctx.paths
-    if os.geteuid() == 0:
-        raise UpdateError("run this as your normal user, not as root")
-    with locked(paths):
-        current = installed_version(paths)
-        if update_only and current is None:
-            raise UpdateError(f"Claude Desktop is not installed; run: {NAME} install")
-        ctx.log("checking Anthropic's signed repository")
-        pkg = fetch_latest(ctx)
-
-        if current == pkg.version and not force:
-            ctx.log(f"already up to date ({current})")
-            return 0
-        if current and not force and compare_versions(pkg.version, current) < 0:
-            raise UpdateError(
-                f"the index offers {pkg.version}, which is older than the installed {current}; "
-                "use --force to downgrade"
-            )
-        if dry_run:
-            ctx.log(f"would install Claude Desktop {pkg.version} (installed: {current or 'none'})")
-            return 0
-
-        paths.app_root.mkdir(parents=True, exist_ok=True)
-        check_free_space(paths.app_root)
-        for stale in paths.app_root.glob(".staging-*"):
-            shutil.rmtree(stale, ignore_errors=True)
-        stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths.app_root))
-        try:
-            root = stage_package(ctx, pkg, stage)
-            files = activate(ctx, root, pkg.version)
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
-
-        new_dir = version_dirname(pkg.version)
-        previous = read_manifest(paths) or {}
-        prev_current = previous.get("current_dir")
-        if isinstance(prev_current, str) and prev_current != new_dir:
-            previous_dir: str | None = prev_current
-        else:
-            old_prev = previous.get("previous_dir")
-            previous_dir = old_prev if isinstance(old_prev, str) and old_prev != new_dir else None
-        write_manifest(paths, pkg.version, files, previous_dir=previous_dir)
-        keep = {new_dir} | running_version_dirs(paths)
-        if previous_dir is not None:
-            keep.add(previous_dir)
-        prune_versions(paths, keep)
-        refresh_desktop_caches(paths)
-        install_self(paths)
-
-        ctx.log(f"installed Claude Desktop {pkg.version}")
-        if current is None and not no_timer and load_config(paths)["timer"] and timer_enable(ctx):
-            ctx.log(f"background update checks are on ({NAME} timer status)")
-        if running_pids(paths):
-            ctx.say("Claude is running: restart it to use the new version.")
-        if str(paths.bin_dir) not in os.environ.get("PATH", "").split(":"):
-            ctx.say(f'Add {paths.bin_dir} to your PATH:  export PATH="$HOME/.local/bin:$PATH"')
+    _install(ctx, force=force, dry_run=dry_run, no_timer=no_timer, update_only=update_only)
     return 0
 
 
-def activate(ctx: Ctx, root: Path, version: str) -> list[Path]:
+def activate(ctx: Ctx, root: Path, version: str) -> tuple[list[Path], str | None]:
     """Move the unpacked app into place and switch the `current` link to it."""
     paths = ctx.paths
     paths.versions_dir.mkdir(parents=True, exist_ok=True)
     dirname = version_dirname(version)
     target = paths.versions_dir / dirname
-    backup = None
+    backup: Path | None = None
+    target_running = False
     if target.exists():
-        backup = paths.versions_dir / f".old-{os.getpid()}"
+        target_running = dirname in running_version_dirs(paths)
+        backup = paths.versions_dir / f".old-{dirname}-{os.getpid()}-{secrets.token_hex(4)}"
         os.rename(target, backup)
-    os.rename(root / APP_SUBDIR, target)
+    moved_new = False
     try:
+        os.rename(root / APP_SUBDIR, target)
+        moved_new = True
         files = install_integration(ctx, root, target)
         swap_symlink(paths.current, f"versions/{dirname}")
     except BaseException:
-        shutil.rmtree(target, ignore_errors=True)
-        if backup is not None:
+        if moved_new:
+            shutil.rmtree(target, ignore_errors=True)
+        if backup is not None and backup.exists():
             os.rename(backup, target)
         raise
+    kept_backup: str | None = None
     if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
-    return files
+        if target_running or backup.name in running_version_dirs(paths):
+            kept_backup = backup.name
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
+    return files, kept_backup
 
 
 def write_manifest(paths: Paths, version: str, files: list[Path], previous_dir: str | None) -> None:
@@ -1517,8 +1637,8 @@ def cmd_check(ctx: Ctx, *, as_json: bool = False) -> int:
 def cmd_status(ctx: Ctx, *, as_json: bool = False) -> int:
     paths = ctx.paths
     current = installed_version(paths)
-    pids = running_pids(paths) if current else []
-    config = load_config(paths)
+    pids = running_pids(paths) if paths.app_root.exists() else []
+    config = load_config(paths, ctx=ctx)
     active = timer_active()
     if as_json:
         ctx.say(
@@ -1543,6 +1663,8 @@ def cmd_status(ctx: Ctx, *, as_json: bool = False) -> int:
         ctx.say(f"  app:      {paths.current.resolve()}")
         ctx.say(f"  launcher: {paths.launcher}")
         ctx.say(f"  running:  {', '.join(map(str, pids)) if pids else 'no'}")
+    elif pids:
+        ctx.say(f"  running:  {', '.join(map(str, pids))}")
     mode = "install automatically" if config["auto_update"] else "notify only"
     ctx.say(f"Background checks: {'on' if active else 'off'} ({mode})")
     return 0
@@ -1550,17 +1672,15 @@ def cmd_status(ctx: Ctx, *, as_json: bool = False) -> int:
 
 def cmd_timer(ctx: Ctx, action: str) -> int:
     if action == "enable":
-        if not timer_enable(ctx):
-            return 1
-        cfg = load_config(ctx.paths)
-        cfg["timer"] = True
-        save_config(ctx.paths, cfg)
+        with locked(ctx.paths):
+            if not timer_enable(ctx):
+                return 1
+            _update_config(ctx, {"timer": True})
         ctx.log("background update checks enabled")
     elif action == "disable":
-        timer_disable(ctx)
-        cfg = load_config(ctx.paths)
-        cfg["timer"] = False
-        save_config(ctx.paths, cfg)
+        with locked(ctx.paths):
+            timer_disable(ctx)
+            _update_config(ctx, {"timer": False})
         ctx.log("background update checks disabled")
     else:
         ctx.say("timer: active" if timer_active() else "timer: inactive")
@@ -1568,10 +1688,11 @@ def cmd_timer(ctx: Ctx, action: str) -> int:
 
 
 def cmd_config(ctx: Ctx, auto_update: str | None) -> int:
-    cfg = load_config(ctx.paths)
     if auto_update is not None:
-        cfg["auto_update"] = auto_update == "on"
-        save_config(ctx.paths, cfg)
+        with locked(ctx.paths):
+            cfg = _update_config(ctx, {"auto_update": auto_update == "on"})
+    else:
+        cfg = load_config(ctx.paths, ctx=ctx)
     ctx.say(f"auto-update: {'on' if cfg['auto_update'] else 'off'}")
     ctx.say(f"timer:       {'on' if cfg['timer'] else 'off'}")
     return 0
@@ -1585,22 +1706,27 @@ def cmd_background_check(ctx: Ctx) -> int:
     pkg = fetch_latest(ctx)
     if compare_versions(pkg.version, current) <= 0:
         return 0
-    if load_config(paths)["auto_update"]:
-        rc = cmd_install(ctx, update_only=True)
-        if rc == 0:
+    if load_config(paths, ctx=ctx)["auto_update"]:
+        installed = _install(ctx, update_only=True, pkg=pkg)
+        if installed is not None:
             notify(
-                f"Claude Desktop updated to {pkg.version}",
+                f"Claude Desktop updated to {installed}",
                 "Restart Claude to use it." if running_pids(paths) else "",
             )
-        return rc
-    marker = paths.state_dir / "notified"
-    with contextlib.suppress(OSError):
-        if marker.read_text(encoding="utf-8").strip() == pkg.version:
-            return 0
-    if not notify_update(ctx, pkg.version):
         return 0
-    paths.state_dir.mkdir(parents=True, exist_ok=True)
-    write_file_atomic(marker, pkg.version + "\n")
+    if installed_version(paths) is None:
+        return 0
+    with locked(paths):
+        current_locked = installed_version(paths)
+        if current_locked is None or compare_versions(pkg.version, current_locked) <= 0:
+            return 0
+        marker = paths.state_dir / "notified"
+        with contextlib.suppress(OSError):
+            if marker.read_text(encoding="utf-8").strip() == pkg.version:
+                return 0
+        if not notify_update(ctx, pkg.version):
+            return 0
+        write_file_atomic(marker, pkg.version + "\n")
     return 0
 
 
@@ -1627,33 +1753,50 @@ def cmd_notify_wait(ctx: Ctx, version: str) -> int:
     if proc.returncode != 0 or proc.stdout.strip() != "update":
         return 0
     try:
-        rc = cmd_install(ctx, update_only=True)
+        installed = _install(ctx, update_only=True)
     except UpdateError as exc:
         notify("Claude Desktop update failed", str(exc))
         return exc.exit_code
-    if rc == 0:
-        installed = installed_version(ctx.paths) or version
+    if installed is not None:
         notify(
             f"Claude Desktop updated to {installed}",
             "Restart Claude to use it." if running_pids(ctx.paths) else "",
         )
-    return rc
+    return 0
 
 
 def cmd_uninstall(ctx: Ctx, *, remove_self: bool, dry_run: bool, assume_yes: bool) -> int:
     paths = ctx.paths
     manifest = read_manifest(paths)
     if manifest is None and not paths.app_root.exists():
+        if remove_self and paths.cli.exists():
+            if dry_run:
+                ctx.log(f"would remove {paths.cli}")
+                return 0
+            if not confirm(ctx, f"Remove {paths.cli}?", assume_yes):
+                ctx.log("cancelled")
+                return 1
+            with locked(paths):
+                if paths.app_root.exists():
+                    raise UpdateError(
+                        "Claude Desktop was installed while waiting for confirmation; "
+                        "re-run uninstall"
+                    )
+                timer_disable(ctx)
+                shutil.rmtree(paths.config_dir, ignore_errors=True)
+                with contextlib.suppress(FileNotFoundError):
+                    paths.cli.unlink()
+                shutil.rmtree(paths.state_dir, ignore_errors=True)
+            ctx.log(f"removed {paths.cli}")
+            return 0
         ctx.log("Claude Desktop is not installed")
         return 0
     if running_pids(paths):
         raise UpdateError(
             "Claude Desktop is running; quit it first (tray icon > Quit), then re-run"
         )
-    files = [Path(f) for f in (manifest or {}).get("files", []) if isinstance(f, str)]
-    # Only ever remove things inside the user's home.
-    files = [f for f in files if f.is_absolute() and paths.home in f.parents]
     if dry_run:
+        files = _manifest_home_files(paths, manifest, ctx=ctx)
         ctx.log(
             f"would remove {paths.app_root}, {len(files)} integration files and the update timer"
         )
@@ -1661,17 +1804,23 @@ def cmd_uninstall(ctx: Ctx, *, remove_self: bool, dry_run: bool, assume_yes: boo
     if not confirm(ctx, "Remove Claude Desktop?", assume_yes):
         ctx.log("cancelled")
         return 1
-    timer_disable(ctx)
-    for f in files:
-        with contextlib.suppress(FileNotFoundError, IsADirectoryError):
-            f.unlink()
-    shutil.rmtree(paths.app_root, ignore_errors=True)
-    shutil.rmtree(paths.state_dir, ignore_errors=True)
-    shutil.rmtree(paths.config_dir, ignore_errors=True)
-    if remove_self:
-        with contextlib.suppress(FileNotFoundError):
-            paths.cli.unlink()
-    refresh_desktop_caches(paths)
+    with locked(paths):
+        if running_pids(paths):
+            raise UpdateError(
+                "Claude Desktop is running; quit it first (tray icon > Quit), then re-run"
+            )
+        files = _manifest_home_files(paths, read_manifest(paths), ctx=ctx)
+        timer_disable(ctx)
+        for f in files:
+            with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+                f.unlink()
+        shutil.rmtree(paths.app_root, ignore_errors=True)
+        shutil.rmtree(paths.config_dir, ignore_errors=True)
+        if remove_self:
+            with contextlib.suppress(FileNotFoundError):
+                paths.cli.unlink()
+        refresh_desktop_caches(paths)
+        shutil.rmtree(paths.state_dir, ignore_errors=True)
     ctx.log("removed Claude Desktop")
     ctx.say(f"Your sign-in and chats in {paths.config_home / 'Claude'} were kept.")
     return 0
@@ -1730,10 +1879,11 @@ def cmd_verify_upstream(ctx: Ctx, *, download: bool) -> int:
     pkg = fetch_latest(ctx)
     ctx.say(f"signed index ok: {PACKAGE_NAME} {pkg.version} ({human_size(pkg.size)})")
     if download:
-        ctx.paths.app_root.mkdir(parents=True, exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=ctx.paths.app_root))
-        try:
-            root = stage_package(ctx, pkg, stage)
+        cache_base = ctx.paths.cache_dir
+        check_free_space(cache_base)
+        cache_base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f"{NAME}-verify-", dir=cache_base) as tmp:
+            root = stage_package(ctx, pkg, Path(tmp))
             ctx.say("package layout ok")
             for label, rel in (
                 ("icons", "usr/share/icons/hicolor"),
@@ -1741,8 +1891,6 @@ def cmd_verify_upstream(ctx: Ctx, *, download: bool) -> int:
                 ("GNOME search provider", f"{APP_SUBDIR}/resources/gnome-search-provider"),
             ):
                 ctx.say(f"  {label}: {'present' if (root / rel).exists() else 'absent'}")
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
     return 0
 
 
