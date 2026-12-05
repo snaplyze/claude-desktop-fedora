@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import io
 import shutil
@@ -187,7 +188,7 @@ class ExtractTests(unittest.TestCase):
     def extract(self, members, extra=None) -> None:
         archive = self.tmp / "data.tar"
         archive.write_bytes(build_data_tar(members, extra=extra))
-        cli.extract_data_archive(self.ctx, archive, self.dest, self.tmp)
+        cli.extract_data_archive(self.ctx, archive, self.dest)
 
     def test_only_wanted_paths_are_unpacked(self) -> None:
         self.extract(
@@ -248,13 +249,169 @@ class ExtractTests(unittest.TestCase):
         deb = self.tmp / "x.deb"
         deb.write_bytes(b"!<arch>\n")
         with self.assertRaises(cli.UpdateError):
-            cli.extract_ar_data_member(deb, self.tmp)
+            cli.extract_deb_data(self.ctx, deb, self.dest)
 
     def test_not_an_ar_archive(self) -> None:
         deb = self.tmp / "x.deb"
         deb.write_bytes(b"<html>404</html>")
         with self.assertRaises(cli.UpdateError):
-            cli.extract_ar_data_member(deb, self.tmp)
+            cli.extract_deb_data(self.ctx, deb, self.dest)
+
+    def test_ar_negative_and_non_ascii_sizes_are_rejected(self) -> None:
+        for raw_size in (b"-60       ", b"-1        ", b"+4        ", "²        ".encode()):
+            header = b"debian-binary   " + b"0           0     0     100644  " + raw_size + b"`\n"
+            self.assertEqual(len(header), 60)
+            deb = self.tmp / "bad-size.deb"
+            deb.write_bytes(b"!<arch>\n" + header)
+            with self.subTest(raw_size=raw_size), self.assertRaises(cli.UpdateError):
+                cli.extract_deb_data(self.ctx, deb, self.dest)
+
+    def test_ar_truncated_member_is_rejected(self) -> None:
+        header = f"{'data.tar':<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{9999:<10}`\n".encode()
+        deb = self.tmp / "trunc.deb"
+        deb.write_bytes(b"!<arch>\n" + header + b"short")
+        with self.assertRaises(cli.UpdateError):
+            cli.extract_deb_data(self.ctx, deb, self.dest)
+
+    @staticmethod
+    def _compress_zst(data: bytes) -> bytes:
+        try:
+            from compression import zstd  # type: ignore[import-not-found]
+        except ImportError:
+            import subprocess
+
+            return subprocess.run(
+                ["zstd", "-q", "-c"], input=data, check=True, capture_output=True
+            ).stdout
+        return zstd.compress(data)
+
+    @staticmethod
+    def _block_stdlib_zstd():
+        import builtins
+
+        real_import = builtins.__import__
+
+        def blocked(name, *args, **kwargs):
+            if name == "compression" or name.startswith("compression."):
+                raise ImportError("blocked for test")
+            return real_import(name, *args, **kwargs)
+
+        return mock.patch("builtins.__import__", side_effect=blocked)
+
+    def test_corrupt_archives_raise_update_error(self) -> None:
+        cases = (
+            ("data.tar", b"not a tar archive" * 100),
+            ("data.tar.xz", b"\xfd7zXZ\x00corrupt"),
+            ("data.tar.gz", b"\x1f\x8bcorrupt"),
+            ("data.tar.bz2", b"BZh9corrupt"),
+            ("data.tar.zst", b"\x28\xb5\x2f\xfdcorrupt"),
+        )
+        for name, payload in cases:
+            deb = self.tmp / f"corrupt-{name}.deb"
+            deb.write_bytes(ar_archive([("debian-binary", b"2.0\n"), (name, payload)]))
+            with self.subTest(name=name), self.assertRaises(cli.UpdateError):
+                cli.extract_deb_data(self.ctx, deb, self.dest)
+        if shutil.which("zstd"):
+            deb = self.tmp / "corrupt-data.tar.zst.deb"
+            with self._block_stdlib_zstd(), self.assertRaises(cli.UpdateError):
+                cli.extract_deb_data(self.ctx, deb, self.dest)
+
+    def test_conflicting_file_and_directory_entries_raise_update_error(self) -> None:
+        with self.assertRaises(cli.UpdateError):
+            self.extract(
+                {
+                    "usr/lib/claude-desktop/item": b"file",
+                    "usr/lib/claude-desktop/item/child": b"nested",
+                }
+            )
+
+    def test_max_extract_bytes_enforced_for_wanted_and_zst_stream(self) -> None:
+        # Both a wanted file and an unwanted-prefix decompression bomb must abort
+        # under both stdlib compression.zstd and the subprocess fallback.
+        backends: list[tuple[str, contextlib.AbstractContextManager[object]]] = [
+            ("default", contextlib.nullcontext())
+        ]
+        if shutil.which("zstd"):
+            backends.append(("subprocess", self._block_stdlib_zstd()))
+        for path in ("usr/lib/claude-desktop/big.bin", "usr/share/doc/claude-desktop/bomb.bin"):
+            big_tar = build_data_tar({path: b"A" * 100_000})
+            zst_bytes = self._compress_zst(big_tar)
+            deb = self.tmp / "big.deb"
+            deb.write_bytes(ar_archive([("debian-binary", b"2.0\n"), ("data.tar.zst", zst_bytes)]))
+            for label, ctx_mgr in backends:
+                dest = self.tmp / f"bomb-{label}-{Path(path).stem}"
+                dest.mkdir(exist_ok=True)
+                with (
+                    self.subTest(path=path, backend=label),
+                    ctx_mgr,
+                    mock.patch.object(cli, "MAX_EXTRACT_BYTES", 4096),
+                    self.assertRaises(cli.UpdateError),
+                ):
+                    cli.extract_deb_data(self.ctx, deb, dest)
+                self.assertEqual([p.name for p in self.tmp.glob("data.tar*")], [])
+
+    def test_zst_streams_without_intermediate_files_both_backends(self) -> None:
+        # Include >64 KiB trailing zero padding after tar EOF to prove subprocess
+        # zstd drains the stream cleanly without dying with SIGPIPE.
+        tar_bytes = build_data_tar(default_files("1.0.0")) + (b"\x00" * 131072)
+        zst_bytes = self._compress_zst(tar_bytes)
+        deb = self.tmp / "ok.deb"
+        deb.write_bytes(ar_archive([("debian-binary", b"2.0\n"), ("data.tar.zst", zst_bytes)]))
+
+        dest1 = self.tmp / "r1"
+        dest1.mkdir()
+        cli.extract_deb_data(self.ctx, deb, dest1)
+        self.assertTrue((dest1 / "usr/lib/claude-desktop/claude-desktop").is_file())
+        self.assertEqual([p.name for p in self.tmp.glob("data.tar*")], [])
+
+        if shutil.which("zstd"):
+            dest2 = self.tmp / "r2"
+            dest2.mkdir()
+            with self._block_stdlib_zstd():
+                cli.extract_deb_data(self.ctx, deb, dest2)
+            self.assertTrue((dest2 / "usr/lib/claude-desktop/claude-desktop").is_file())
+            self.assertEqual([p.name for p in self.tmp.glob("data.tar*")], [])
+
+    def test_zst_subprocess_timeout_and_missing_binary(self) -> None:
+        import subprocess
+        import sys
+        import time
+
+        tar_bytes = build_data_tar(default_files("1.0.0"))
+        deb = self.tmp / "stall.deb"
+        deb.write_bytes(ar_archive([("debian-binary", b"2.0\n"), ("data.tar.zst", tar_bytes)]))
+
+        with (
+            self._block_stdlib_zstd(),
+            mock.patch.object(cli.subprocess, "Popen", side_effect=FileNotFoundError("zstd")),
+            self.assertRaisesRegex(cli.UpdateError, "zstd is required"),
+        ):
+            cli.extract_deb_data(self.ctx, deb, self.dest)
+
+        real_popen = subprocess.Popen
+
+        def slow_popen(_cmd, **kwargs):
+            return real_popen(
+                [sys.executable, "-c", "import time; time.sleep(5)"], **kwargs
+            )
+
+        t0 = time.monotonic()
+        with (
+            self._block_stdlib_zstd(),
+            mock.patch.object(cli, "ZSTD_TIMEOUT", 0.15),
+            mock.patch.object(cli.subprocess, "Popen", side_effect=slow_popen),
+            self.assertRaisesRegex(cli.UpdateError, "timed out"),
+        ):
+            cli.extract_deb_data(self.ctx, deb, self.dest)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_max_extract_files_limit_is_enforced(self) -> None:
+        members = {f"usr/lib/claude-desktop/f{i}": b"x" for i in range(10)}
+        with (
+            mock.patch.object(cli, "MAX_EXTRACT_FILES", 5),
+            self.assertRaises(cli.UpdateError),
+        ):
+            self.extract(members)
 
 
 class ArchiveFormatTests(unittest.TestCase):
@@ -266,10 +423,10 @@ class ArchiveFormatTests(unittest.TestCase):
         deb = ar_archive([("debian-binary", b"2.0\n"), ("data.tar.gz", gzip.compress(data))])
         pkg = tmp / "p.deb"
         pkg.write_bytes(deb)
-        member = cli.extract_ar_data_member(pkg, tmp)
-        self.assertEqual(member.name, "data.tar.gz")
-        with tarfile.open(member) as tf:
-            self.assertIn("./usr/lib/claude-desktop/claude-desktop", tf.getnames())
+        with cli.open_ar_data_member(pkg) as (name, stream):
+            self.assertEqual(name, "data.tar.gz")
+            with gzip.GzipFile(fileobj=stream) as gz, tarfile.open(fileobj=gz, mode="r|") as tf:
+                self.assertIn("./usr/lib/claude-desktop/claude-desktop", tf.getnames())
 
 
 class PathsTests(unittest.TestCase):

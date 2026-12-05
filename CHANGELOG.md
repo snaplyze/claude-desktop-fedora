@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Stream `.deb` `data.tar.*` archives (including `.zst` on Python 3.14+ and via
+  `zstd` subprocess fallback) directly into the staging root without writing
+  intermediate `data.tar.*` or `data.tar` copies to disk.
+
+### Fixed
+
+- Reject negative/non-ASCII `ar` member sizes and truncated `.deb` members,
+  enforce `MAX_EXTRACT_BYTES` and `MAX_EXTRACT_FILES` during streaming unpack
+  (including `.zst` streams), and report corrupt archive errors cleanly without
+  tracebacks.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
