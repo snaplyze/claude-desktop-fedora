@@ -27,7 +27,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
   via `read1()`, and add `TimeoutStartSec=30m` to `claude-update.service`.
 - Harden Debian version, `Release`, `Packages`, and `Content-Length` parsers
   against non-ASCII digits (`²`), missing `Architecture`, case/tab deb822
-  variations, and naive `Valid-Until` timestamps.
+  variations, trailing newlines (`\Z`), and naive `Valid-Until` timestamps.
 - Reject negative/non-ASCII `ar` member sizes and truncated `.deb` members,
   enforce `MAX_EXTRACT_BYTES` and `MAX_EXTRACT_FILES` during streaming unpack
   (including `.zst` streams), and report corrupt archive errors cleanly without

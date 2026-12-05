@@ -634,6 +634,30 @@ class VerificationTests(RepoTestCase):
         self.assertTrue(any(p.endswith("/Packages.gz") for p in self.repo.requested_paths))
         self.assertTrue(any(p.endswith("/Packages") for p in self.repo.requested_paths))
 
+    def test_inrelease_http_500_and_403_do_not_fall_back_to_detached(self) -> None:
+        # Even with valid detached Release + Release.gpg present, non-404 HTTP errors
+        # on InRelease must raise NetworkError (exit 75) and never fall back.
+        self.repo.detached_release = True
+        self.repo.publish("1.0.0")
+        for status in (500, 403):
+            with self.subTest(status=status):
+                self.repo.status_overrides["/dists/stable/InRelease"] = status
+                self.repo.requested_paths.clear()
+                self.err.truncate(0)
+                self.err.seek(0)
+                self.assertEqual(self.main("install"), cli.EXIT_TEMPFAIL)
+                self.assertFalse(
+                    any(p.endswith("/Release") or p.endswith("/Release.gpg") for p in self.repo.requested_paths),
+                    self.repo.requested_paths,
+                )
+        self.repo.status_overrides.clear()
+
+    def test_missing_packages_entry_in_release_is_rejected(self) -> None:
+        self.repo.publish("1.0.0")
+        empty_rel = f"Origin: Mock\nSuite: stable\nValid-Until: {self.repo.valid_until}\nSHA256:\n"
+        (self.repo.root / "dists/stable/InRelease").write_text(self.key.clearsign(empty_rel))
+        self.assertRejected("not listed in the signed index")
+
 
 class CheckAndStatusTests(RepoTestCase):
     def test_check_exit_codes(self) -> None:
@@ -745,6 +769,14 @@ class CheckAndStatusTests(RepoTestCase):
         self.assertFalse(self.paths.launcher.exists())
         self.assertFalse(self.paths.app_root.exists())
         self.assertFalse(unrelated_cache.exists())
+
+    def test_verify_upstream_index_only_does_not_download_deb(self) -> None:
+        self.repo.publish("1.0.0")
+        self.repo.requested_paths.clear()
+        self.assertEqual(self.main("verify-upstream"), 0, self.err.getvalue())
+        self.assertIn("signed index ok: claude-desktop 1.0.0", self.out.getvalue())
+        self.assertFalse(any(p.endswith(".deb") for p in self.repo.requested_paths))
+        self.assertFalse(self.paths.app_root.exists())
 
     def test_installed_version_rejects_empty_and_status_reports_running_pids(self) -> None:
         self.repo.publish("1.0.0")
@@ -927,17 +959,47 @@ class BackgroundCheckTests(RepoTestCase):
         self.assertFalse((self.paths.state_dir / "notified").exists())
 
     def test_nothing_to_do_when_current(self) -> None:
-        self.main("install")  # no-op
+        # 1) latest == installed (1.1.0 == 1.1.0): quiet, no notify, no marker.
+        self.assertEqual(self.main("update"), 0, self.err.getvalue())
+        self.assertEqual(cli.installed_version(self.paths), "1.1.0")
+        self.tools.calls.clear()
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.transient_notifies(), [])
+        self.assertEqual(self.notifications(), [])
+        self.assertFalse((self.paths.state_dir / "notified").exists())
+
+        # 2) latest < installed (1.0.0 < 1.1.0): also quiet, no notify, no marker.
         self.repo.entries.pop()
         self.repo.write_index()
-        self.assertEqual(self.main("background-check"), 0)
+        self.tools.calls.clear()
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.transient_notifies(), [])
         self.assertEqual(self.notifications(), [])
+        self.assertFalse((self.paths.state_dir / "notified").exists())
 
     def test_not_installed_is_quiet(self) -> None:
         self.main("uninstall", "-y")
         self.tools.calls.clear()
-        self.assertEqual(self.main("background-check"), 0)
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertEqual(self.main("background-check"), 0)
+        self.assertEqual(self.transient_notifies(), [])
         self.assertEqual(self.notifications(), [])
+        self.assertFalse((self.paths.state_dir / "notified").exists())
+
+    def test_has_notification_daemon_falls_back_to_gdbus_when_busctl_missing(self) -> None:
+        self.tools.busctl_missing = True
+        self.tools.notify_daemon = True
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertTrue(cli.has_notification_daemon())
+        self.assertTrue(self.tools.ran("gdbus", "call"))
+
+        self.tools.calls.clear()
+        self.tools.notify_daemon = False
+        with mock.patch.object(cli, "have", return_value=True):
+            self.assertFalse(cli.has_notification_daemon())
+        self.assertTrue(self.tools.ran("gdbus", "call"))
 
     def test_network_failure_does_not_fail_the_unit(self) -> None:
         self.repo.close()
@@ -1010,6 +1072,19 @@ class UninstallTests(RepoTestCase):
             self.assertEqual(self.main("uninstall"), 1)
         self.assertIn("pass -y", self.err.getvalue())
 
+    def test_interactive_tty_prompt_cancel_and_confirm(self) -> None:
+        with mock.patch.object(cli.sys, "stdin") as stdin:
+            stdin.isatty.return_value = True
+            stdin.readline.return_value = "n\n"
+            self.assertEqual(self.main("uninstall"), 1)
+        self.assertTrue(self.paths.app_root.exists())
+
+        with mock.patch.object(cli.sys, "stdin") as stdin:
+            stdin.isatty.return_value = True
+            stdin.readline.return_value = "yes\n"
+            self.assertEqual(self.main("uninstall"), 0, self.err.getvalue())
+        self.assertFalse(self.paths.app_root.exists())
+
     def test_uninstall_when_not_installed(self) -> None:
         self.main("uninstall", "-y")
         self.assertEqual(self.main("uninstall", "-y"), 0)
@@ -1064,6 +1139,28 @@ class TimerAndConfigTests(CliBaseTestCase):
         self.assertFalse((self.paths.unit_dir / "claude-update.timer").exists())
         self.assertFalse(cli.load_config(self.paths)["timer"])
 
+    def test_timer_status_and_enable_failure_paths(self) -> None:
+        self.tools.timer_active = True
+        self.assertEqual(self.main("timer", "status"), 0)
+        self.assertIn("timer: active", self.out.getvalue())
+
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.tools.timer_active = False
+        self.assertEqual(self.main("timer", "status"), 0)
+        self.assertIn("timer: inactive", self.out.getvalue())
+
+        self.tools.systemd_available = False
+        self.assertEqual(self.main("timer", "enable"), 1)
+        self.assertIn("no systemd user session", self.err.getvalue())
+
+        self.err.truncate(0)
+        self.err.seek(0)
+        self.tools.systemd_available = True
+        self.tools.timer_enable_ok = False
+        self.assertEqual(self.main("timer", "enable"), 1)
+        self.assertIn("could not enable", self.err.getvalue())
+
     def test_disabled_timer_is_not_reenabled_by_install(self) -> None:
         self.main("timer", "disable")
         repo = MockRepo(self.tmp, cached_gpg_key("anthropic-mock"))
@@ -1100,11 +1197,22 @@ class TimerAndConfigTests(CliBaseTestCase):
 
 
 class CoworkTests(CliBaseTestCase):
+    def _patch_system_paths(self, present: set[str]):
+        real_exists = Path.exists
+
+        def fake_exists(path_obj: Path) -> bool:
+            s = str(path_obj)
+            if s.startswith(("/dev/", "/usr/share/OVMF/", "/usr/share/edk2/", "/usr/libexec/")):
+                return s in present
+            return real_exists(path_obj)
+
+        return mock.patch.object(Path, "exists", fake_exists)
+
     def test_atomic_prints_instructions_and_runs_nothing(self) -> None:
         with (
             mock.patch.object(cli, "is_atomic", return_value=True),
             mock.patch.object(cli.platform, "machine", return_value="x86_64"),
-            mock.patch.object(cli.Path, "exists", return_value=True),
+            self._patch_system_paths({"/dev/kvm"}),
             mock.patch.object(cli.subprocess, "run") as run,
         ):
             self.assertEqual(self.main("cowork"), 0)
@@ -1117,7 +1225,7 @@ class CoworkTests(CliBaseTestCase):
         with (
             mock.patch.object(cli, "is_atomic", return_value=False),
             mock.patch.object(cli.platform, "machine", return_value="x86_64"),
-            mock.patch.object(cli.Path, "exists", return_value=True),
+            self._patch_system_paths({"/dev/kvm"}),
             mock.patch.object(cli.subprocess, "run") as run,
         ):
             self.assertEqual(self.main("cowork", "--dry-run"), 0)
@@ -1130,24 +1238,85 @@ class CoworkTests(CliBaseTestCase):
         with mock.patch.object(cli.platform, "machine", return_value="aarch64"):
             self.assertEqual(self.main("cowork", "--dry-run"), 1)
 
+    def test_missing_kvm_device_raises_error(self) -> None:
+        with (
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths(set()),
+        ):
+            self.assertEqual(self.main("cowork", "--dry-run"), 1)
+        self.assertIn("/dev/kvm", self.err.getvalue())
+
     def test_cowork_resolves_username_when_user_env_is_unset(self) -> None:
         env = {k: v for k, v in os.environ.items() if k != "USER"}
         with (
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(cli, "is_atomic", return_value=True),
             mock.patch.object(cli.platform, "machine", return_value="x86_64"),
-            mock.patch.object(cli.Path, "exists", return_value=True),
+            self._patch_system_paths({"/dev/kvm"}),
         ):
             self.assertEqual(self.main("cowork"), 0)
         text = self.out.getvalue()
         self.assertNotIn("'$USER'", text)
         self.assertIn("sudo usermod -aG kvm ", text)
 
+    def test_cowork_confirm_and_sudo_execution_paths(self) -> None:
+        # 1) Non-TTY without -y fails before running sudo.
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=False),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths({"/dev/kvm"}),
+            mock.patch.object(cli.sys, "stdin") as stdin,
+            mock.patch.object(cli.subprocess, "run") as run,
+        ):
+            stdin.isatty.return_value = False
+            self.assertEqual(self.main("cowork"), 1)
+        run.assert_not_called()
+        self.assertIn("pass -y", self.err.getvalue())
+
+        # 2) Interactive TTY decline cancels cleanly without running sudo.
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=False),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths({"/dev/kvm"}),
+            mock.patch.object(cli.sys, "stdin") as stdin,
+            mock.patch.object(cli.subprocess, "run") as run,
+        ):
+            stdin.isatty.return_value = True
+            stdin.readline.return_value = "n\n"
+            self.assertEqual(self.main("cowork"), 1)
+        run.assert_not_called()
+
+        # 3) Accepted run executes all 4 steps and succeeds.
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=False),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths({"/dev/kvm"}),
+            mock.patch.object(
+                cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+            ) as run,
+        ):
+            self.assertEqual(self.main("cowork", "-y"), 0, self.err.getvalue())
+        self.assertEqual(run.call_count, 4)
+
+        # 4) Failed sudo step aborts with UpdateError (exit 1).
+        self.err.truncate(0)
+        self.err.seek(0)
+        with (
+            mock.patch.object(cli, "is_atomic", return_value=False),
+            mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+            self._patch_system_paths({"/dev/kvm"}),
+            mock.patch.object(
+                cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)
+            ),
+        ):
+            self.assertEqual(self.main("cowork", "-y"), 1)
+        self.assertIn("step failed", self.err.getvalue())
+
     def test_missing_sudo_raises_update_error(self) -> None:
         with (
             mock.patch.object(cli, "is_atomic", return_value=False),
             mock.patch.object(cli.platform, "machine", return_value="x86_64"),
-            mock.patch.object(cli.Path, "exists", return_value=True),
+            self._patch_system_paths({"/dev/kvm"}),
             mock.patch.object(cli.subprocess, "run", side_effect=FileNotFoundError("sudo")),
         ):
             self.assertEqual(self.main("cowork", "-y"), 1)
@@ -1164,7 +1333,7 @@ class SelfUpdateTests(RepoTestCase):
         return {"CLAUDE_UPDATE_RELEASE_BASE_URL": self.repo.url}
 
     def test_updates_installed_cli(self) -> None:
-        new = CLI_PATH.read_text().replace('VERSION = "0.1.0"', 'VERSION = "9.9.9"')
+        new = CLI_PATH.read_text().replace(f'VERSION = "{cli.VERSION}"', 'VERSION = "9.9.9"', 1)
         env = self.serve_release(new)
         with mock.patch.dict(os.environ, env):
             self.assertEqual(self.main("self-update"), 0, self.err.getvalue())
@@ -1172,18 +1341,38 @@ class SelfUpdateTests(RepoTestCase):
         self.assertTrue(os.access(self.paths.cli, os.X_OK))
         self.assertIn("9.9.9", self.out.getvalue())
 
+        # Running self-update again with identical content reports already up to date.
+        self.out.truncate(0)
+        self.out.seek(0)
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.main("self-update"), 0, self.err.getvalue())
+        self.assertIn("already the latest release", self.out.getvalue())
+
     def test_checksum_mismatch(self) -> None:
+        self.paths.cli.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.cli.write_text("#!/usr/bin/env python3\n# keep existing\n")
         env = self.serve_release(CLI_PATH.read_text(), sums_ok=False)
         with mock.patch.dict(os.environ, env):
             self.assertEqual(self.main("self-update"), 1)
         self.assertIn("checksum mismatch", self.err.getvalue())
-        self.assertFalse(self.paths.cli.exists())
+        # Existing installed CLI is preserved untouched on verification failure.
+        self.assertIn("# keep existing", self.paths.cli.read_text())
 
     def test_syntax_error_is_rejected(self) -> None:
+        self.paths.cli.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.cli.write_text("#!/usr/bin/env python3\n# keep existing\n")
         env = self.serve_release("def broken(:\n")
         with mock.patch.dict(os.environ, env):
             self.assertEqual(self.main("self-update"), 1)
         self.assertIn("does not parse", self.err.getvalue())
+        self.assertIn("# keep existing", self.paths.cli.read_text())
+
+    def test_non_https_base_url_is_refused(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"CLAUDE_UPDATE_RELEASE_BASE_URL": "http://example.invalid/rel"}
+        ):
+            self.assertEqual(self.main("self-update", upstream=cli.Upstream()), 1)
+        self.assertIn("refusing to download over http", self.err.getvalue())
 
     def test_invalid_repo_name(self) -> None:
         for repo in ("nope", "../x", "a/..", "a/b/c"):
@@ -1195,29 +1384,88 @@ class SelfUpdateTests(RepoTestCase):
 
 
 class DoctorTests(CliBaseTestCase):
-    def test_doctor_reports_without_crashing(self) -> None:
+    def _patch_system_paths(self, present: set[str]):
+        real_exists = Path.exists
+
+        def fake_exists(path_obj: Path) -> bool:
+            s = str(path_obj)
+            if s.startswith(("/dev/", "/usr/share/OVMF/", "/usr/share/edk2/", "/usr/libexec/")):
+                return s in present
+            return real_exists(path_obj)
+
+        return mock.patch.object(Path, "exists", fake_exists)
+
+    def test_doctor_all_good_and_gnome_warning_isolated_from_host(self) -> None:
         repo = MockRepo(self.tmp, cached_gpg_key("anthropic-mock"))
         self.addCleanup(repo.close)
         repo.publish("1.0.0")
         self.main("install", upstream=repo.upstream())
+        all_devices = {"/dev/kvm", "/dev/vhost-vsock", "/usr/share/OVMF/OVMF_CODE.fd"}
+        env = {"PATH": f"{self.paths.bin_dir}:/usr/bin", "XDG_CURRENT_DESKTOP": "GNOME"}
+
         self.out.truncate(0)
         self.out.seek(0)
-        self.assertEqual(self.main("doctor"), 0)
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(cli, "have", return_value=True),
+            self._patch_system_paths(all_devices),
+        ):
+            self.assertEqual(self.main("doctor"), 0)
         text = self.out.getvalue()
         self.assertIn("ok    installed: 1.0.0", text)
-        self.assertIn("Cowork", text)
+        self.assertIn("ok    tray icon", text)
+        self.assertIn("All good.", text)
+        self.assertNotIn("warn  ", text)
+
+        # Missing AppIndicator extension, keyring, kvm group, and devices produce warnings.
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.tools.gnome_extensions_stdout = ""
+        self.tools.keyring_ok = False
+        self.tools.groups_stdout = "wheel\n"
+        self.tools.timer_active = False
+        with (
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin", "XDG_CURRENT_DESKTOP": "GNOME"}),
+            mock.patch.object(cli, "have", return_value=False),
+            self._patch_system_paths(set()),
+        ):
+            self.assertEqual(self.main("doctor"), 0)
+        warn_text = self.out.getvalue()
+        for needle in (
+            "warn  ~/.local/bin is not on PATH",
+            "warn  gpg is missing",
+            "warn  background update checks are off",
+            "warn  no keyring",
+            "warn  GNOME hides tray icons",
+            "warn  /dev/kvm is missing",
+            "warn  not in the kvm group",
+            "warn  vhost_vsock is not loaded",
+            "warn  QEMU is missing",
+            "warn  UEFI firmware",
+            "warn  virtiofsd is missing",
+            "Fix the warnings above",
+        ):
+            self.assertIn(needle, warn_text)
 
     def test_doctor_uses_run_command_for_id_and_single_installed_version_call(self) -> None:
         self.tools.calls.clear()
-        with mock.patch.object(
-            cli, "installed_version", wraps=cli.installed_version
-        ) as iv_spy:
+        with (
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin", "XDG_CURRENT_DESKTOP": ""}),
+            mock.patch.object(cli, "have", return_value=False),
+            self._patch_system_paths(set()),
+            mock.patch.object(cli, "installed_version", wraps=cli.installed_version) as iv_spy,
+        ):
             self.assertEqual(self.main("doctor"), 0)
         self.assertEqual(iv_spy.call_count, 1)
         self.assertTrue(self.tools.ran("id", "-nG"))
 
     def test_doctor_before_install(self) -> None:
-        self.assertEqual(self.main("doctor"), 0)
+        with (
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin", "XDG_CURRENT_DESKTOP": ""}),
+            mock.patch.object(cli, "have", return_value=False),
+            self._patch_system_paths(set()),
+        ):
+            self.assertEqual(self.main("doctor"), 0)
         self.assertIn("warn  not installed", self.out.getvalue())
 
 
