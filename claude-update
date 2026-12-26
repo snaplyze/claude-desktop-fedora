@@ -1937,10 +1937,11 @@ fi
 # Links Claude opens go through our xdg-open, so a browser it starts does not
 # inherit Claude's CHROME_DESKTOP and pose as Claude.
 export PATH="$shim${PATH:+:$PATH}"
-# On GNOME the app asks for a global shortcut on every start and GNOME shows
-# a prompt each time, so skip that request there.
+# On GNOME and umbriel the app asks for a global shortcut on every unapproved
+# start (with a hex-prefixed shortcut ID on umbriel) and shows a prompt each
+# time, so skip that request there.
 case "${XDG_CURRENT_DESKTOP:-}" in
-    *GNOME*) set -- --disable-features=GlobalShortcutsPortal "$@" ;;
+    *GNOME*|*umbriel*|*Umbriel*) set -- --disable-features=GlobalShortcutsPortal "$@" ;;
 esac
 # Chromium's os_crypt only auto-selects a keyring on a fixed list of desktops
 # and falls back to plaintext on standalone Wayland compositors (Hyprland,

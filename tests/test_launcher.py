@@ -90,9 +90,13 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.launch(CLAUDE_UPDATE_NO_DARK_FIX="1")["GTK_THEME"], "")
 
     def test_gnome_skips_the_global_shortcut_request(self) -> None:
-        gnome = self.launch("two words", XDG_CURRENT_DESKTOP="GNOME")
-        self.assertEqual(gnome["argc"], "2")
-        self.assertEqual(gnome["args"], "[--disable-features=GlobalShortcutsPortal][two words]")
+        for desktop in ("GNOME", "umbriel", "Umbriel"):
+            with self.subTest(desktop=desktop):
+                res = self.launch("two words", XDG_CURRENT_DESKTOP=desktop)
+                self.assertEqual(res["argc"], "2")
+                self.assertEqual(
+                    res["args"], "[--disable-features=GlobalShortcutsPortal][two words]"
+                )
         self.assertEqual(self.launch("two words", XDG_CURRENT_DESKTOP="KDE")["args"], "[two words]")
         self.assertEqual(
             self.launch("two words", XDG_CURRENT_DESKTOP="Hyprland")["args"], "[two words]"
@@ -110,8 +114,16 @@ class LauncherTests(unittest.TestCase):
         for desktop in ("umbriel", "Hyprland", "sway", "niri", "MATE", "LXQt", ""):
             with self.subTest(desktop=desktop):
                 res = self.launch("two words", XDG_CURRENT_DESKTOP=desktop)
-                self.assertEqual(res["argc"], "2")
-                self.assertEqual(res["args"], "[--password-store=gnome-libsecret][two words]")
+                if desktop == "umbriel":
+                    self.assertEqual(res["argc"], "3")
+                    self.assertEqual(
+                        res["args"],
+                        "[--password-store=gnome-libsecret]"
+                        "[--disable-features=GlobalShortcutsPortal][two words]",
+                    )
+                else:
+                    self.assertEqual(res["argc"], "2")
+                    self.assertEqual(res["args"], "[--password-store=gnome-libsecret][two words]")
 
     def test_chromium_known_desktops_skip_password_store_override(self) -> None:
         called = self.tmp / "busctl.called"
@@ -228,13 +240,13 @@ class LauncherTests(unittest.TestCase):
         )
         self.assertEqual(
             self.launch("--password-store=basic", "arg", XDG_CURRENT_DESKTOP="umbriel")["args"],
-            "[--password-store=basic][arg]",
+            "[--disable-features=GlobalShortcutsPortal][--password-store=basic][arg]",
         )
         self.assertEqual(
             self.launch("--password-store", "kwallet6", "arg", XDG_CURRENT_DESKTOP="umbriel")[
                 "args"
             ],
-            "[--password-store][kwallet6][arg]",
+            "[--disable-features=GlobalShortcutsPortal][--password-store][kwallet6][arg]",
         )
         self.assertEqual(
             self.launch(
@@ -242,7 +254,7 @@ class LauncherTests(unittest.TestCase):
                 XDG_CURRENT_DESKTOP="umbriel",
                 CLAUDE_UPDATE_NO_KEYRING_FIX="1",
             )["args"],
-            "[arg]",
+            "[--disable-features=GlobalShortcutsPortal][arg]",
         )
         self.assertFalse(called.exists())
 
@@ -250,7 +262,8 @@ class LauncherTests(unittest.TestCase):
         self.fake_tool("busctl", 'printf "Comm=gnome-keyring-d\\n"; exit 0')
         self.assertEqual(
             self.launch("--", "--password-store=basic", XDG_CURRENT_DESKTOP="umbriel")["args"],
-            "[--password-store=gnome-libsecret][--][--password-store=basic]",
+            "[--password-store=gnome-libsecret][--disable-features=GlobalShortcutsPortal]"
+            "[--][--password-store=basic]",
         )
 
     def test_shim_dir_is_first_on_path(self) -> None:

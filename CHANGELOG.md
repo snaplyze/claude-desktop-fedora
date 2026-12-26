@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Pass `--disable-features=GlobalShortcutsPortal` on `umbriel` in the generated
+  `claude-desktop` launcher (matching GNOME) so Claude Desktop does not trigger
+  a pending `GlobalShortcuts.BindShortcuts` prompt with a hex-prefixed shortcut
+  ID on every unapproved launch.
 - Strictly verify Sequoia/`apt 3.0`-compatible `InRelease` envelopes carrying a
   single OpenPGP v4 binary-document signature (`sigtype=0x00` over LF bytes)
   directly against the pinned `KEY_FINGERPRINT` when `gpg --decrypt` reports
