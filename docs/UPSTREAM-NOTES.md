@@ -229,3 +229,42 @@ Resolution:
 - `claude-update doctor` now checks lock/wallet state and warns when an
   outdated launcher or `CLAUDE_UPDATE_NO_KEYRING_FIX=1` prevents keyring use on
   non-standard desktops.
+
+## f) Live upstream check (`2026-12-26`): `InRelease` `BADSIG` regression
+
+Measured on: 2026-12-26 (Fedora 45, `x86_64`, isolated temporary `HOME`, read-only).
+
+Observed facts:
+
+- `key.asc`: HTTP 200 (1,688 bytes), fingerprint unchanged
+  (`31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`).
+- `dists/stable/InRelease`: **HTTP 200** (3,006 bytes,
+  `Last-Modified: Thu, 24 Dec 2026 23:17:59 GMT`, previously HTTP 404 on 2026-12-05).
+  - `gpg --decrypt InRelease` exits `1` with `BADSIG BAA929FF1A7ECACE`
+    (signature timestamp `1798154194`).
+  - The signed plaintext inside `InRelease` is byte-for-byte identical to
+    `dists/stable/Release` (`diff -u` is empty).
+  - Diagnostic check: detaching the signature block from `InRelease` verifies
+    with `GOODSIG` and `VALIDSIG 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`
+    (`rc=0`) against `Release` **with its trailing `\n` stripped** (sigclass
+    `0x00`), indicating a clearsign generation bug on Anthropic's side rather
+    than RFC 4880 §7.1 canonicalization.
+- `dists/stable/Release`: HTTP 200 (2,124 bytes,
+  `Last-Modified: Thu, 24 Dec 2026 23:18:01 GMT`).
+- `dists/stable/Release.gpg`: HTTP 200 (833 bytes, signature timestamp `1798154193`).
+  - `gpg --verify Release.gpg Release` exits `0` with `GOODSIG` and
+    `VALIDSIG 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`.
+- `Release` headers remain stable across `2026-12-05` and `2026-12-26`:
+  `Suite: stable`, `Codename: stable`, `Origin: Anthropic`, `Label: Anthropic`,
+  `Components: main`, `Architectures: amd64 arm64`,
+  `Valid-Until: Sat, 23 Jan 2027 23:15:59 UTC`.
+- Latest `amd64` version in `main/binary-amd64/Packages.gz`: `20.3155.1`
+  (up from `18.35363.2` on `2026-12-05` and `19.9903.1` in scheduled smoke-test
+  run `49427466071` on `2026-12-15`).
+- Scheduled `upstream-smoke-test.yml` run `50817151482` (`2026-12-21`) failed on
+  both `amd64` and `arm64` with `error: the InRelease signature check failed`.
+
+Decision:
+
+- Keep strict fail-closed verification (fallback to `Release` + `Release.gpg`
+  only on HTTP 404, never on `BADSIG`) and track upstream recovery in issue #55.
