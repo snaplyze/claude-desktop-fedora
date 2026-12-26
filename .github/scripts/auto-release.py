@@ -78,7 +78,7 @@ def resolve_versions(cli_mod: Any, upstream: Any | None = None) -> tuple[str, st
 
 
 def normalize_cli_source(source: bytes) -> bytes:
-    normalized, count = VERSION_LINE_RE.subn(b'VERSION = "<VERSION>"', source, count=1)
+    normalized, count = VERSION_LINE_RE.subn(b'VERSION = "<VERSION>"', source)
     if count != 1:
         raise ReleaseAutomationError(
             'claude-update must contain exactly one VERSION = "X.Y.Z" line'
@@ -111,17 +111,17 @@ def compute_fingerprint(repo_root: Path, amd64_version: str, arm64_version: str)
 
 
 def _flatten_releases(payload: Any) -> list[Mapping[str, Any]]:
-    if isinstance(payload, list):
-        releases: list[Mapping[str, Any]] = []
-        for item in payload:
-            if isinstance(item, list):
-                releases.extend(_flatten_releases(item))
-            elif isinstance(item, dict):
-                releases.append(item)
-        return releases
-    if isinstance(payload, dict):
-        return [payload]
-    raise ReleaseAutomationError("Releases payload must be a JSON list")
+    if not isinstance(payload, list):
+        raise ReleaseAutomationError("Releases payload must be a JSON list")
+    releases: list[Mapping[str, Any]] = []
+    for item in payload:
+        if isinstance(item, list):
+            releases.extend(_flatten_releases(item))
+        elif isinstance(item, dict):
+            releases.append(item)
+        else:
+            raise ReleaseAutomationError("Releases payload entries must be JSON objects")
+    return releases
 
 
 def parse_semver_tag(tag: Any) -> tuple[int, int, int, int] | None:
@@ -226,7 +226,7 @@ def stage_release(repo_root: Path, version: str, out_dir: Path) -> None:
         raise ReleaseAutomationError(f"Invalid release version: {version!r}")
     cli_source = (repo_root / "claude-update").read_bytes()
     replacement = f'VERSION = "{version}"'.encode("ascii")
-    staged_cli, count = VERSION_LINE_RE.subn(replacement, cli_source, count=1)
+    staged_cli, count = VERSION_LINE_RE.subn(replacement, cli_source)
     if count != 1:
         raise ReleaseAutomationError(
             'claude-update must contain exactly one VERSION = "X.Y.Z" line'
@@ -303,8 +303,9 @@ def _cmd_resolve(_args: argparse.Namespace) -> int:
         if isinstance(exc, ReleaseAutomationError):
             raise
         raise ReleaseAutomationError(f"Failed to resolve upstream version: {exc}") from exc
+    out_env = os.environ.get("GITHUB_OUTPUT")
     _write_github_output(
-        Path(os.environ["GITHUB_OUTPUT"]) if "GITHUB_OUTPUT" in os.environ else None,
+        Path(out_env) if out_env else None,
         {"amd64-version": amd64_version, "arm64-version": arm64_version},
     )
     return 0
@@ -320,8 +321,9 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root)
     fingerprint = compute_fingerprint(repo_root, args.amd64_version, args.arm64_version)
     plan = choose_release(args.amd64_version, args.arm64_version, releases, fingerprint)
+    out_env = os.environ.get("GITHUB_OUTPUT")
     _write_github_output(
-        Path(os.environ["GITHUB_OUTPUT"]) if "GITHUB_OUTPUT" in os.environ else None,
+        Path(out_env) if out_env else None,
         {
             "build": "true" if plan.build else "false",
             "tag": plan.tag,

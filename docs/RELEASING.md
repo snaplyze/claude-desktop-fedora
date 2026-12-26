@@ -13,8 +13,8 @@ Release tags follow the verified upstream Claude Desktop version:
 
 - `v<X.Y.Z>` — first release for an upstream version (for example `v20.3155.1`).
 - `v<X.Y.Z>.<N>` — installer revision `N` (`>= 1`) for the same upstream version
-  when `claude-update`, `install.sh`, `uninstall.sh`, or the upstream architecture
-  version changes (for example `v20.3155.1.1`).
+  when `claude-update`, `install.sh`, or `uninstall.sh` changes (for example
+  `v20.3155.1.1`).
 
 The release title is `Claude Desktop <X.Y.Z>` (with `— revision <N>` for revisions).
 The published `claude-update` asset has its `VERSION` constant stamped to the

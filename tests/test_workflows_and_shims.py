@@ -164,7 +164,34 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(mod.ReleaseAutomationError):
             mod.choose_release("20.3155.1", "20.3155.2", [], fp)
 
-        # 5) Stage stamps 4-component VERSION into dist/claude-update only (in-repo untouched).
+        # 5) Normalization, duplicate VERSION rejection, JSON validation, and stage integrity.
+        import hashlib
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        self.assertEqual(
+            mod.normalize_cli_source(b'VERSION = "0.2.2"\n'),
+            mod.normalize_cli_source(b'VERSION = "20.3155.1.1"\n'),
+        )
+        with self.assertRaises(mod.ReleaseAutomationError):
+            mod.normalize_cli_source(b'VERSION = "0.2.2"\nVERSION = "0.2.3"\n')
+        with self.assertRaises(mod.ReleaseAutomationError):
+            mod._flatten_releases({"message": "Not Found"})
+        self.assertIsNone(mod.parse_semver_tag("v20.3155.1.0"))
+        self.assertIsNotNone(cli.CLI_VERSION_RE.search('VERSION = "0.2.2"'))
+        plan_multi = mod.choose_release(
+            "20.3155.1",
+            "20.3155.1",
+            [
+                {"tag_name": "v20.3155.1.2", "draft": False, "prerelease": False, "body": "a"},
+                {"tag_name": "v20.3155.1.10", "draft": False, "prerelease": False, "body": "b"},
+                {"tag_name": "v99.0.0", "draft": False, "prerelease": True, "body": "pre"},
+            ],
+            fp2,
+        )
+        self.assertEqual((plan_multi.tag, plan_multi.revision, plan_multi.is_latest), ("v20.3155.1.11", 11, True))
+
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "dist"
             orig_cli = CLI_PATH.read_bytes()
@@ -174,6 +201,9 @@ class WorkflowTests(unittest.TestCase):
                 sorted(p.name for p in out_dir.iterdir()),
                 ["SHA256SUMS", "claude-update", "install.sh", "uninstall.sh"],
             )
+            for exe_name in ("claude-update", "install.sh", "uninstall.sh"):
+                self.assertEqual(stat.S_IMODE((out_dir / exe_name).stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((out_dir / "SHA256SUMS").stat().st_mode), 0o644)
             staged = (out_dir / "claude-update").read_text(encoding="utf-8")
             self.assertIn('VERSION = "20.3155.1.1"', staged)
             self.assertIsNotNone(cli.CLI_VERSION_RE.search(staged))
@@ -189,10 +219,60 @@ class WorkflowTests(unittest.TestCase):
                 [line.split()[1] for line in sum_lines],
                 ["claude-update", "install.sh", "uninstall.sh"],
             )
-            # Verify --plan CLI output against JSON array.
+            for line in sum_lines:
+                digest, fname = line.split()
+                self.assertEqual(digest, hashlib.sha256((out_dir / fname).read_bytes()).hexdigest())
+
+            # Duplicate VERSION line must be rejected by stage_release too.
+            dup_repo = Path(tmp) / "dup"
+            dup_repo.mkdir()
+            (dup_repo / "claude-update").write_bytes(orig_cli + b'\nVERSION = "9.9.9"\n')
+            shutil.copy2(ROOT / "install.sh", dup_repo / "install.sh")
+            shutil.copy2(ROOT / "uninstall.sh", dup_repo / "uninstall.sh")
+            with self.assertRaises(mod.ReleaseAutomationError):
+                mod.stage_release(dup_repo, "20.3155.1", Path(tmp) / "dup-dist")
+
+            # Invoke `plan` CLI command writing to GITHUB_OUTPUT and falling back to stdout on empty env.
             rel_file = Path(tmp) / "releases.json"
             rel_file.write_text(json.dumps([existing_same]), encoding="utf-8")
-            self.assertEqual(len(mod._flatten_releases(json.loads(rel_file.read_text()))), 2)
+            gh_out = Path(tmp) / "gh_output"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_out)}):
+                self.assertEqual(
+                    mod.main(
+                        [
+                            "plan",
+                            "--amd64-version",
+                            "20.3155.1",
+                            "--arm64-version",
+                            "20.3155.1",
+                            "--releases",
+                            str(rel_file),
+                            "--repo-root",
+                            str(ROOT),
+                        ]
+                    ),
+                    0,
+                )
+            self.assertIn("build=false\n", gh_out.read_text(encoding="utf-8"))
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), redirect_stdout(buf):
+                self.assertEqual(
+                    mod.main(
+                        [
+                            "plan",
+                            "--amd64-version",
+                            "20.3155.1",
+                            "--arm64-version",
+                            "20.3155.1",
+                            "--releases",
+                            str(rel_file),
+                            "--repo-root",
+                            str(ROOT),
+                        ]
+                    ),
+                    0,
+                )
+            self.assertIn("tag=v20.3155.1\n", buf.getvalue())
 
         # 6) Resolve verifies real signed MockRepo (amd64+arm64) and fails closed on bad InRelease.
         import hashlib
@@ -414,9 +494,11 @@ if args[:2] == ["release", "view"]:
         print(json.dumps(rel))
     sys.exit(0)
 
-if args[:2] == ["release", "delete"]:
-    tag = args[2]
-    state["releases"].pop(tag, None)
+if args[:3] == ["api", "-X", "DELETE"]:
+    target_id = args[3].rsplit("/", 1)[-1]
+    for tag_k, rel_v in list(state["releases"].items()):
+        if str(rel_v.get("databaseId")) == target_id:
+            state["releases"].pop(tag_k, None)
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -438,9 +520,15 @@ def collect_assets(rest):
 if args[:2] == ["release", "create"]:
     tag = args[2]
     assets = collect_assets(args[3:])
+    created = [{"name": Path(a).name, "state": "uploaded"} for a in assets]
+    if state.get("create_starter"):
+        created.append({"name": "stray.bin", "state": "starter"})
+    elif state.get("create_drop_one"):
+        created = created[:-1]
     state["releases"][tag] = {
+        "databaseId": 4242,
         "isDraft": "--draft" in args,
-        "assets": [{"name": Path(a).name, "state": "uploaded"} for a in assets],
+        "assets": created,
     }
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
@@ -525,17 +613,32 @@ sys.exit(2)
             ["release", "edit", "v20.3155.1", "--draft=false", "--latest=true"],
         )
 
-        # 2) Stale draft is deleted before recreating (compatible with Immutable releases).
+        # 2) Stale draft is deleted by numeric ID before recreating (Immutable releases safe).
         proc, calls = run_publish(
             "v20.3155.1",
-            {"releases": {"v20.3155.1": {"isDraft": True, "assets": all_assets[:2]}}},
+            {
+                "releases": {
+                    "v20.3155.1": {"databaseId": 12345, "isDraft": True, "assets": all_assets[:2]}
+                }
+            },
             is_latest="true",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn(["release", "delete", "v20.3155.1", "--yes"], calls)
+        self.assertIn(
+            ["api", "-X", "DELETE", "repos/snaplyze/claude-desktop-fedora/releases/12345"], calls
+        )
         self.assertTrue(any(c[:2] == ["release", "create"] for c in calls))
 
-        # 3) Backport passes --latest=false.
+        # 3) Draft with lingering starter asset or missing file after create must NOT be promoted.
+        for bad_flag in ("create_starter", "create_drop_one"):
+            proc, calls = run_publish(
+                "v20.3155.1", {"releases": {}, bad_flag: True}, is_latest="true"
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("unexpected assets", proc.stderr.lower())
+            self.assertFalse(any("--draft=false" in c for c in calls))
+
+        # 4) Backport passes --latest=false.
         proc, calls = run_publish("v19.9903.1", {"releases": {}}, is_latest="false")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(
@@ -543,32 +646,36 @@ sys.exit(2)
             ["release", "edit", "v19.9903.1", "--draft=false", "--latest=false"],
         )
 
-        # 4) Transient gh release view error aborts without deleting or creating.
+        # 5) Transient gh release view error aborts without deleting or creating.
         proc, calls = run_publish(
             "v20.3155.1", {"releases": {}, "view_error": "HTTP 502: Bad Gateway"}
         )
         self.assertEqual(proc.returncode, 1)
-        self.assertFalse(any(c[:2] in (["release", "create"], ["release", "delete"]) for c in calls))
+        self.assertFalse(any(c[:2] in (["release", "create"], ["api", "-X"]) for c in calls))
 
-        # 5) Already-published release with all 4 uploaded assets -> no-op exit 0.
+        # 6) Already-published release with all 4 uploaded assets -> no-op exit 0.
         proc, calls = run_publish(
             "v20.3155.1",
-            {"releases": {"v20.3155.1": {"isDraft": False, "assets": all_assets}}},
+            {"releases": {"v20.3155.1": {"databaseId": 99, "isDraft": False, "assets": all_assets}}},
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([c[:2] for c in calls], [["release", "view"]])
 
-        # 6) Published release with missing or non-uploaded asset -> fails loudly.
+        # 7) Published release with missing or non-uploaded asset -> fails loudly.
         for bad_assets in (
             all_assets[:2],
             [*all_assets, {"name": "stray.bin", "state": "starter"}],
         ):
             proc, _ = run_publish(
                 "v20.3155.1",
-                {"releases": {"v20.3155.1": {"isDraft": False, "assets": bad_assets}}},
+                {
+                    "releases": {
+                        "v20.3155.1": {"databaseId": 99, "isDraft": False, "assets": bad_assets}
+                    }
+                },
             )
             self.assertEqual(proc.returncode, 1)
-            self.assertIn("unexpected assets", proc.stderr)
+            self.assertIn("unexpected assets", proc.stderr.lower())
 
 
 class ShimTests(unittest.TestCase):
