@@ -21,7 +21,7 @@
 [![Python 3.10–3.15 stdlib](https://img.shields.io/badge/Python-3.10%E2%80%933.15%20stdlib-3776AB?style=flat-square&logo=python&logoColor=white)](#разработка-и-проверки)
 [![MIT License](https://img.shields.io/badge/license-MIT-6E7681?style=flat-square)](LICENSE)
 
-[Быстрый старт](#быстрый-старт) · [Возможности](#возможности) · [Безопасность](#безопасность-и-цепочка-доверия) · [Справочник CLI](#справочник-cli) · [Обновления](#автоматические-обновления) · [Fedora Atomic и Cowork](#fedora-atomic-и-cowork) · [Рабочий стол](#интеграция-с-рабочим-столом) · [Удаление](#удаление)
+[Сайт](https://snaplyze.github.io/claude-desktop-fedora/) · [Быстрый старт](#быстрый-старт) · [Возможности](#возможности) · [Безопасность](#безопасность-и-цепочка-доверия) · [Справочник CLI](#справочник-cli) · [Обновления](#автоматические-обновления) · [Fedora Atomic и Cowork](#fedora-atomic-и-cowork) · [Рабочий стол](#интеграция-с-рабочим-столом) · [Удаление](#удаление)
 
 </div>
 
