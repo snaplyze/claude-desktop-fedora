@@ -19,6 +19,9 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Call `os.fchmod`, `flush()`, and `os.fsync` on the temporary file before
+  `os.replace`, and `os.fsync` on the parent directory after `os.replace`, in
+  `write_file_atomic` for crash/power-loss durability on `btrfs`.
 - Handle `ValueError` raised by `http.client.HTTPResponse.begin()` on Python
   3.14.11+ and 3.15.3+ for oversized `Content-Length` headers (exceeding the
   integer string conversion limit), dropping the connection and raising
