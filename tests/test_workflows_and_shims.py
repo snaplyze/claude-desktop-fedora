@@ -34,7 +34,9 @@ def load(path: Path) -> dict[str, Any]:
 class WorkflowTests(unittest.TestCase):
     def test_workflows_exist(self) -> None:
         names = sorted(p.name for p in WORKFLOWS.glob("*.yml"))
-        self.assertEqual(names, ["ci.yml", "codeql.yml", "release.yml", "upstream-smoke-test.yml"])
+        self.assertEqual(
+            names, ["ci.yml", "codeql.yml", "pages.yml", "release.yml", "upstream-smoke-test.yml"]
+        )
 
     def test_all_actions_are_pinned_to_a_commit(self) -> None:
         raw = {p.name: p.read_text() for p in WORKFLOWS.glob("*.yml")}
@@ -386,6 +388,113 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("\n~~~~~~~\n", summary)
             self.assertIn("### Verified Release headers", summary)
             self.assertIn("~~~~~~~~text\n", summary)
+
+    def test_pages_workflow_and_build_site_script(self) -> None:
+        import importlib.util
+
+        wf = load(WORKFLOWS / "pages.yml")
+        self.assertEqual(wf["permissions"], {})
+        self.assertIn("workflow_dispatch", wf["on"])
+        self.assertIn("workflow_run", wf["on"])
+        self.assertEqual(wf["jobs"]["build"]["permissions"], {"contents": "read"})
+        self.assertEqual(
+            wf["jobs"]["deploy"]["permissions"], {"pages": "write", "id-token": "write"}
+        )
+
+        script = ROOT / ".github" / "scripts" / "build-site.py"
+        spec = importlib.util.spec_from_file_location("build_site", script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Release metadata parsing + fallback sanitization.
+        self.assertEqual(
+            mod.parse_release_metadata(
+                {"tag_name": "v20.3155.1", "name": "Claude Desktop 20.3155.1"}
+            ),
+            ("v20.3155.1", "20.3155.1"),
+        )
+        self.assertEqual(
+            mod.parse_release_metadata(
+                {"tag_name": "v20.3155.1.2", "name": "Claude Desktop 20.3155.1 — revision 2"}
+            ),
+            ("v20.3155.1.2", "20.3155.1"),
+        )
+        self.assertEqual(
+            mod.parse_release_metadata({"tag_name": "<script>", "name": "bad"}),
+            ("latest", "latest"),
+        )
+
+        # Validation rejects invalid repos, non-HTTPS URLs, and symlink out_dir.
+        with self.assertRaises(ValueError):
+            mod._validate_repo("../evil")
+        with self.assertRaises(ValueError):
+            mod._validate_pages_url("http://example.com")
+        with self.assertRaises(ValueError):
+            mod._validate_pages_url("https://user:pass@example.com")
+
+        # Redirect handler blocks HTTP downgrade and strips Authorization cross-origin.
+        import urllib.request
+
+        handler = mod._HttpsOnlyRedirectHandler()
+        req = urllib.request.Request(
+            "https://api.github.com/repos/a/b/releases/latest",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/x")
+        cross = handler.redirect_request(req, None, 302, "Found", {}, "https://other.example/x")
+        assert cross is not None
+        self.assertNotIn("Authorization", cross.headers)
+
+        # End-to-end build leaves zero unreplaced @TOKEN@ placeholders and copies assets.
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "_site"
+            output_html, tag, app_ver = mod.build_site(
+                site_dir=ROOT / "site",
+                out_dir=out_dir,
+                repo="snaplyze/claude-desktop-fedora",
+                pages_url="https://snaplyze.github.io/claude-desktop-fedora",
+                release_tag="v20.3155.1",
+                app_version="20.3155.1",
+            )
+            self.assertEqual((tag, app_ver), ("v20.3155.1", "20.3155.1"))
+            rendered = output_html.read_text(encoding="utf-8")
+            self.assertNotRegex(rendered, r"@[A-Z0-9_]+@")
+            self.assertIn("v20.3155.1", rendered)
+            self.assertIn("Claude Desktop 20.3155.1", rendered)
+            self.assertTrue((out_dir / "styles.css").is_file())
+            self.assertTrue((out_dir / "app.js").is_file())
+            self.assertTrue((out_dir / "assets" / "favicon.svg").is_file())
+
+            # Unknown placeholder fails closed.
+            bad_site = Path(td) / "bad_site"
+            bad_site.mkdir()
+            (bad_site / "index.html.in").write_text("@UNKNOWN_TOKEN@", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "UNKNOWN_TOKEN"):
+                mod.build_site(
+                    site_dir=bad_site,
+                    out_dir=Path(td) / "out2",
+                    repo="snaplyze/claude-desktop-fedora",
+                    pages_url="https://snaplyze.github.io/claude-desktop-fedora",
+                    release_tag="v20.3155.1",
+                    app_version="20.3155.1",
+                )
+
+            # Symlink output directory is refused.
+            real_target = Path(td) / "real"
+            real_target.mkdir()
+            sym_out = Path(td) / "sym_out"
+            sym_out.symlink_to(real_target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                mod.build_site(
+                    site_dir=ROOT / "site",
+                    out_dir=sym_out,
+                    repo="snaplyze/claude-desktop-fedora",
+                    pages_url="https://snaplyze.github.io/claude-desktop-fedora",
+                    release_tag="v20.3155.1",
+                    app_version="20.3155.1",
+                )
 
     def test_cli_is_executable(self) -> None:
         self.assertTrue(CLI_PATH.stat().st_mode & stat.S_IXUSR)

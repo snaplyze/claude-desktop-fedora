@@ -21,7 +21,7 @@
 [![Python 3.10–3.15 stdlib](https://img.shields.io/badge/Python-3.10%E2%80%933.15%20stdlib-3776AB?style=flat-square&logo=python&logoColor=white)](#development-and-verification)
 [![MIT License](https://img.shields.io/badge/license-MIT-6E7681?style=flat-square)](LICENSE)
 
-[Quick Start](#quick-start) · [Highlights](#highlights) · [Security & Trust Chain](#security-and-trust-chain) · [CLI Reference](#cli-reference) · [Updates](#automatic-updates) · [Fedora Atomic & Cowork](#fedora-atomic-and-cowork) · [Desktop](#desktop-integration) · [Uninstall](#uninstall)
+[Website](https://snaplyze.github.io/claude-desktop-fedora/) · [Quick Start](#quick-start) · [Highlights](#highlights) · [Security & Trust Chain](#security-and-trust-chain) · [CLI Reference](#cli-reference) · [Updates](#automatic-updates) · [Fedora Atomic & Cowork](#fedora-atomic-and-cowork) · [Desktop](#desktop-integration) · [Uninstall](#uninstall)
 
 </div>
 
