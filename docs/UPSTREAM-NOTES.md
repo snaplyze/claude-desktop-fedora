@@ -290,3 +290,30 @@ Resolution:
   `gpg --decrypt` remains the primary path and will succeed cleanly with no
   warning once Anthropic switches `InRelease` to `sigtype=0x01` + CRLF. Tracked
   in issue #55.
+
+## g) `GlobalShortcuts` portal prompt on `umbriel` (`claude-desktop 20.3155.1`)
+
+Measured on: 2026-12-26 (Fedora 45, `x86_64`, `XDG_CURRENT_DESKTOP=umbriel`,
+`umbriel 1.0.0`, `xdg-desktop-portal-umbriel`).
+
+Observed facts:
+
+- `org.freedesktop.impl.portal.desktop.umbriel` advertises
+  `org.freedesktop.portal.GlobalShortcuts`.
+- On every unapproved launch, `claude-desktop` logs
+  `[globalShortcut] GlobalShortcuts portal availability: true` and calls
+  `CreateSession` (`com.anthropic.Claude`), `ListShortcuts` (returns `[]`), and
+  `BindShortcuts` with a hex-prefixed ID:
+  `"7AC2CF34DB2DB52E6C3A034D4CE49AF2-Ctrl+Alt+Space"`, description
+  `"Claude shortcut: Ctrl+Alt+Space"`, `preferred_trigger: "CTRL+ALT+space"`.
+- `umbriel global-shortcuts` reports the binding as live and `pending true`
+  with no D-Bus `Response` within 4 s.
+- Passing `--disable-features=GlobalShortcutsPortal` produces `0`
+  `GlobalShortcuts` D-Bus calls and leaves `umbriel global-shortcuts` empty
+  (only logging `[warn] Global shortcut registration refused { accelerator: 'Ctrl+Alt+Space', identifier: 0 }` in `main.log`).
+
+Resolution:
+
+- Extend the launcher's `GlobalShortcutsPortal` opt-out `case` from `*GNOME*`
+  to `*GNOME*|*umbriel*|*Umbriel*`, keeping `KDE` and `Hyprland` unchanged.
+  Tracked in issue #72.
