@@ -585,12 +585,27 @@ class HttpTests(unittest.TestCase):
                     f"{base}/item-{i}", Path(tmp) / f"f{i}", max_bytes=1024, allow_insecure=True
                 )
             self.assertEqual(connections, 1)
-            # Non-ASCII and 5000-digit Content-Length must raise UpdateError, never ValueError.
+            # Non-ASCII and 5000-digit Content-Length must raise UpdateError (not NetworkError
+            # or ValueError), avoid retrying a reused connection, and drop the poisoned socket.
+            dest = Path(tmp) / "u"
             for bad_path in ("/unicode-cl", "/huge-cl"):
-                with self.subTest(bad_path=bad_path), self.assertRaises(cli.UpdateError):
+                with self.subTest(bad_path=bad_path):
+                    conns_before = connections
+                    with self.assertRaises(cli.UpdateError) as cm:
+                        session.get(
+                            f"{base}{bad_path}", dest, max_bytes=1024, allow_insecure=True
+                        )
+                    self.assertNotIsInstance(cm.exception, cli.NetworkError)
+                    self.assertEqual(cm.exception.exit_code, 1)
+                    self.assertFalse(dest.exists())
+                    self.assertEqual(connections, conns_before)
                     session.get(
-                        f"{base}{bad_path}", Path(tmp) / "u", max_bytes=1024, allow_insecure=True
+                        f"{base}/after{bad_path}",
+                        Path(tmp) / f"after-{bad_path.lstrip('/')}",
+                        max_bytes=1024,
+                        allow_insecure=True,
                     )
+                    self.assertEqual(connections, conns_before + 1)
 
     def test_expected_size_aborts_early_and_local_write_error_is_update_error(self) -> None:
         from http.server import BaseHTTPRequestHandler
