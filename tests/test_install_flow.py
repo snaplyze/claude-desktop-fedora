@@ -659,6 +659,197 @@ class VerificationTests(RepoTestCase):
         (self.repo.root / "dists/stable/InRelease").write_text(self.key.clearsign(empty_rel))
         self.assertRejected("not listed in the signed index")
 
+    def _binary_clearsign(self, key, release_text: str) -> bytes:
+        body = release_text.rstrip("\n").encode("utf-8")
+        sig = key.detach_sign(body)
+        return b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + body + b"\n" + sig
+
+    def _sample_release_text(self) -> str:
+        self.repo.detached_release = True
+        self.repo.publish("1.0.0")
+        return (self.repo.root / "dists/stable/Release").read_text(encoding="utf-8")
+
+    def test_binary_sigtype_inrelease_verifies_directly_without_detached_fallback(self) -> None:
+        release_text = self._sample_release_text()
+        inrel = self.repo.root / "dists/stable/InRelease"
+        inrel.write_bytes(self._binary_clearsign(self.key, release_text))
+        self.repo.requested_paths.clear()
+        self.assertEqual(self.main("install"), 0, self.err.getvalue())
+        self.assertEqual(cli.installed_version(self.paths), "1.0.0")
+        self.assertFalse(
+            any(
+                p.endswith("/Release") or p.endswith("/Release.gpg")
+                for p in self.repo.requested_paths
+            ),
+            self.repo.requested_paths,
+        )
+        self.assertIn("binary signature type 0x00", self.err.getvalue())
+
+    def test_binary_sigtype_inrelease_rejects_tampering_and_untrusted_key(self) -> None:
+        release_text = self._sample_release_text()
+        inrel = self.repo.root / "dists/stable/InRelease"
+
+        # Tampered body must be rejected even with valid Release + Release.gpg beside it.
+        good = self._binary_clearsign(self.key, release_text)
+        inrel.write_bytes(good.replace(b"Origin: Mock", b"Origin: Evil"))
+        self.repo.requested_paths.clear()
+        self.assertRejected("InRelease")
+        self.assertFalse(
+            any(
+                p.endswith("/Release") or p.endswith("/Release.gpg")
+                for p in self.repo.requested_paths
+            ),
+            self.repo.requested_paths,
+        )
+
+        # Second untrusted key in key.asc must be rejected immediately (wrong BADSIG key ID).
+        self.err.truncate(0)
+        self.err.seek(0)
+        other = cached_gpg_key("mallory")
+        (self.repo.root / "key.asc").write_text(self.key.armored + other.armored)
+        inrel.write_bytes(self._binary_clearsign(other, release_text))
+        self.assertRejected("InRelease signature check failed")
+
+    def test_binary_clearsign_parser_rejects_ambiguous_framing_and_packets(self) -> None:
+        import base64
+        import tempfile
+
+        release_text = self._sample_release_text()
+        valid = self._binary_clearsign(self.key, release_text)
+        # Positive controls: trailing LF and no trailing LF.
+        self.assertIsNotNone(cli._extract_binary_clearsign_inrelease(valid))
+        self.assertIsNotNone(cli._extract_binary_clearsign_inrelease(valid.rstrip(b"\n")))
+
+        # Standard sigtype=0x01 clearsign must never enter the binary CSF path.
+        standard = self.key.clearsign(release_text).encode("utf-8")
+        self.assertIsNone(cli._extract_binary_clearsign_inrelease(standard))
+
+        def wrap_sig(raw_pkt: bytes, crc: bytes = b"=AAAA") -> bytes:
+            return (
+                b"\n"
+                + base64.encodebytes(raw_pkt).strip()
+                + b"\n"
+                + crc
+            )
+
+        # Synthetic packet-header checks (new format, lengths, tag, version, SHA-2, canonical b64).
+        body_v4_bin_sha256 = bytes([4, 0x00, 1, 8, 0, 0])
+        self.assertTrue(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0xC2, 6]) + body_v4_bin_sha256)))
+        self.assertTrue(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0x8A, 0, 0, 0, 6]) + body_v4_bin_sha256)))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0xC2, 224]) + body_v4_bin_sha256)))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0xC2, 255, 0, 0, 0, 7]) + body_v4_bin_sha256)))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0x8B]) + body_v4_bin_sha256)))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0x84, 6]) + body_v4_bin_sha256)))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0x88, 6, 3, 0x00, 1, 8, 0, 0]))))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0x88, 6, 4, 0x00, 1, 2, 0, 0]))))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig((bytes([0x88, 6]) + body_v4_bin_sha256)[:-1])))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(wrap_sig(bytes([0x88, 6]) + body_v4_bin_sha256 + b"\x00")))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(b"\nVersion: x\n" + wrap_sig(bytes([0x88, 6]) + body_v4_bin_sha256)))
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(b"\n\n" + wrap_sig(bytes([0x88, 6]) + body_v4_bin_sha256)[1:]))
+        # Non-canonical base64 pad bit: 'Q==' -> 'R==' decodes to the same byte (0x01).
+        raw_pkt_10 = bytes([0x88, 8]) + bytes([4, 0x00, 1, 8, 0, 0, 0, 1])
+        noncanon_b64 = base64.b64encode(raw_pkt_10)
+        self.assertTrue(noncanon_b64.endswith(b"Q=="))
+        tampered_b64 = noncanon_b64[:-3] + b"R=="
+        self.assertEqual(base64.b64decode(tampered_b64, validate=True), raw_pkt_10)
+        self.assertFalse(cli._is_single_v4_binary_sig_packet(b"\n" + tampered_b64 + b"\n=AAAA"))
+
+        # Craft double-packet armor by duplicating the raw signature packet bytes.
+        sig_start = valid.index(b"\n-----BEGIN PGP SIGNATURE-----\n") + 1
+        sig_lines = valid[sig_start:].splitlines()
+        b64_raw = b"".join(
+            ln for ln in sig_lines if ln and not ln.startswith((b"-----", b"="))
+        )
+        pkt = base64.b64decode(b64_raw)
+        crc_line = next(ln for ln in sig_lines if ln.startswith(b"="))
+        doubled_sig = (
+            b"-----BEGIN PGP SIGNATURE-----\n\n"
+            + base64.encodebytes(pkt + pkt).strip()
+            + b"\n"
+            + crc_line
+            + b"\n-----END PGP SIGNATURE-----\n"
+        )
+        # Missing CRC24 line.
+        no_crc_sig = (
+            b"-----BEGIN PGP SIGNATURE-----\n\n"
+            + b"\n".join(ln for ln in sig_lines[2:-1] if not ln.startswith(b"="))
+            + b"\n-----END PGP SIGNATURE-----\n"
+        )
+        bad_cases = {
+            "crlf": valid.replace(b"\n", b"\r\n"),
+            "body_cr": valid.replace(b"Origin: Mock\n", b"Origin: Mock\r\n"),
+            "leading_blank": b"\n" + valid,
+            "trailing_garbage": valid + b"extra\n",
+            "extra_armor_header": valid.replace(b"Hash: SHA512\n", b"Hash: SHA512\nComment: x\n"),
+            "missing_hash_header": valid.replace(b"Hash: SHA512\n\n", b"\n"),
+            "dash_escaped_body": valid.replace(b"Origin: Mock", b"- Origin: Mock"),
+            "duplicate_sig_marker": valid.replace(
+                b"\n-----BEGIN PGP SIGNATURE-----\n",
+                b"\n-----BEGIN PGP SIGNATURE-----\n\n-----BEGIN PGP SIGNATURE-----\n",
+            ),
+            "duplicate_end_marker": valid + b"-----END PGP SIGNATURE-----\n",
+            "double_packet": valid[:sig_start] + doubled_sig,
+            "missing_crc": valid[:sig_start] + no_crc_sig,
+            "empty_body": valid.split(b"\n\n", 1)[0] + b"\n\n" + valid[sig_start - 1 :],
+            "invalid_sigtype_0x01": standard,
+        }
+        for name, sample in bad_cases.items():
+            with self.subTest(case=name):
+                self.assertIsNone(cli._extract_binary_clearsign_inrelease(sample))
+
+        # verify_inrelease cleanup and strict BADSIG-only guard.
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            inrel_path = work / "InRelease"
+            out_path = work / "Release"
+            gnupg = work / "gnupg"
+            gnupg.mkdir(mode=0o700)
+            cli._run_gpg(gnupg, "--import", str(self.repo.root / "key.asc"))
+
+            # Tampered binary CSF fails and leaves neither output nor temp sig file behind.
+            inrel_path.write_bytes(valid.replace(b"Origin: Mock", b"Origin: Evil"))
+            with self.assertRaisesRegex(cli.UpdateError, "InRelease signature check failed"):
+                cli.verify_inrelease(gnupg, inrel_path, out_path, self.key.fingerprint)
+            self.assertFalse(out_path.exists())
+            self.assertEqual(list(work.glob(".inrelease-*.sig")), [])
+
+            # Tampered standard sigtype=0x01 clearsign must also unlink output on failure.
+            inrel_path.write_bytes(standard.replace(b"Origin: Mock", b"Origin: Evil"))
+            with self.assertRaisesRegex(cli.UpdateError, "InRelease signature check failed"):
+                cli.verify_inrelease(gnupg, inrel_path, out_path, self.key.fingerprint)
+            self.assertFalse(out_path.exists())
+
+            # Non-BADSIG, wrong-key BADSIG, and mixed BADSIG+EXPKEYSIG must short-circuit.
+            inrel_path.write_bytes(valid)
+            pinned_id = self.key.fingerprint[-16:]
+            for status_text in (
+                "[GNUPG:] NO_PUBKEY 0123456789ABCDEF\n",
+                "[GNUPG:] BADSIG 0123456789ABCDEF Mallory\n",
+                f"[GNUPG:] BADSIG {pinned_id} Test\n[GNUPG:] EXPKEYSIG {pinned_id} Test\n",
+            ):
+                with self.subTest(status=status_text.strip()):
+                    fake_proc = cli.subprocess.CompletedProcess(["gpg"], 2, status_text, "")
+                    with (
+                        mock.patch.object(cli, "_run_gpg", return_value=fake_proc) as run_mock,
+                        self.assertRaisesRegex(cli.UpdateError, "InRelease signature check failed"),
+                    ):
+                        cli.verify_inrelease(gnupg, inrel_path, out_path, self.key.fingerprint)
+                    self.assertEqual(run_mock.call_count, 1)
+
+            # Exception during second gpg --verify cleans up both output and temp sig file.
+            pinned_badsig = cli.subprocess.CompletedProcess(
+                ["gpg"], 1, f"[GNUPG:] BADSIG {pinned_id} Test\n", ""
+            )
+            with (
+                mock.patch.object(
+                    cli, "_run_gpg", side_effect=[pinned_badsig, OSError("boom")]
+                ),
+                self.assertRaisesRegex(OSError, "boom"),
+            ):
+                cli.verify_inrelease(gnupg, inrel_path, out_path, self.key.fingerprint)
+            self.assertFalse(out_path.exists())
+            self.assertEqual(list(work.glob(".inrelease-*.sig")), [])
+
 
 class CheckAndStatusTests(RepoTestCase):
     def test_check_exit_codes(self) -> None:

@@ -42,13 +42,16 @@ A single-file Python CLI.
 
 1. `key.asc` is imported into a throw-away `GNUPGHOME`; its fingerprint must equal
    `KEY_FINGERPRINT`.
-2. `InRelease` is fetched first and verified with `gpg --decrypt`; if `InRelease`
-   returns HTTP 404 (as Anthropic's repository currently serves detached signatures),
-   `Release` and `Release.gpg` are fetched and verified with `gpg --verify`.
-   In both cases the status output must contain a `VALIDSIG` whose primary key is
-   the pinned fingerprint and a matching `GOODSIG`. A bad `InRelease` never falls
-   back to `Release.gpg`, and a second key placed in `key.asc` cannot sign for
-   Anthropic.
+2. `InRelease` is fetched first and verified with `gpg --decrypt`. If `gpg --decrypt`
+   reports `BADSIG` on an unambiguous LF clearsign envelope carrying a single
+   OpenPGP v4 binary-document signature packet (`sigtype=0x00`, accepted by
+   Sequoia `sqv` / Debian `apt 3.0`), `verify_inrelease` verifies the exact
+   extracted body bytes directly with `gpg --verify --` and warns on stderr.
+   If `InRelease` returns HTTP 404, `Release` and `Release.gpg` are fetched and
+   verified with `gpg --verify`. In every path the status output must contain a
+   `VALIDSIG` whose primary key is the pinned fingerprint and a matching `GOODSIG`.
+   A bad `InRelease` never falls back to `Release.gpg`, and a second key placed
+   in `key.asc` cannot sign for Anthropic.
 3. `Valid-Until` must be in the future (stops replay of an old signed index).
 4. The SHA-256 of `Packages` must match the signed `Release` entry.
 5. The chosen `Filename`, `Version`, `SHA256` and `Size` are validated against strict

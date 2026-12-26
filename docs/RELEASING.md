@@ -28,8 +28,10 @@ entry, or tag push is required for upstream-driven releases.
 1. **`plan` (`contents: read`):** runs `.github/scripts/auto-release.py resolve`
    using `claude-update`'s pinned OpenPGP verification (`KEY_FINGERPRINT`) against
    both `amd64` and `arm64`, refusing to release if the two architectures report
-   different versions or if `InRelease` fails verification (fail-closed; see
-   `docs/UPSTREAM-NOTES.md`). Lists existing releases via `gh api --paginate --slurp`,
+   different versions or if `InRelease` fails verification (including strict
+   direct verification of Anthropic's `sigtype=0x00` LF `InRelease` without
+   falling back to `Release.gpg`; see `docs/UPSTREAM-NOTES.md`). Lists existing
+   releases via `gh api --paginate --slurp`,
    computes a SHA-256 fingerprint over the normalized `claude-update` source,
    `install.sh`, `uninstall.sh`, and both upstream versions, and selects the next
    tag (skipping when the highest matching published release already contains the

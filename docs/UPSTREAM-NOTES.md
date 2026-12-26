@@ -230,41 +230,63 @@ Resolution:
   outdated launcher or `CLAUDE_UPDATE_NO_KEYRING_FIX=1` prevents keyring use on
   non-standard desktops.
 
-## f) Live upstream check (`2026-12-26`): `InRelease` `BADSIG` regression
+## f) Live upstream check (`2026-12-26`): `InRelease` `sigtype=0x00` (`BADSIG` in GnuPG, accepted by Sequoia/`apt 3.0`)
 
-Measured on: 2026-12-26 (Fedora 45, `x86_64`, isolated temporary `HOME`, read-only).
+Measured on: 2026-12-26 (Fedora 45, `x86_64`, isolated temporary `HOME`, read-only,
+plus throwaway `debian:trixie` container removed after verification).
 
 Observed facts:
 
 - `key.asc`: HTTP 200 (1,688 bytes), fingerprint unchanged
   (`31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`).
 - `dists/stable/InRelease`: **HTTP 200** (3,006 bytes,
-  `Last-Modified: Thu, 24 Dec 2026 23:17:59 GMT`, previously HTTP 404 on 2026-12-05).
-  - `gpg --decrypt InRelease` exits `1` with `BADSIG BAA929FF1A7ECACE`
-    (signature timestamp `1798154194`).
-  - The signed plaintext inside `InRelease` is byte-for-byte identical to
-    `dists/stable/Release` (`diff -u` is empty).
-  - Diagnostic check: detaching the signature block from `InRelease` verifies
-    with `GOODSIG` and `VALIDSIG 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`
-    (`rc=0`) against `Release` **with its trailing `\n` stripped** (sigclass
-    `0x00`), indicating a clearsign generation bug on Anthropic's side rather
-    than RFC 4880 §7.1 canonicalization.
+  `Last-Modified: Thu, 24 Dec 2026 23:17:59 GMT`, `x-goog-generation: 1798154278932969`,
+  previously HTTP 404 on `2026-12-05`).
+  - `gpg --decrypt InRelease`, `gpg --verify InRelease`, and `gpgv` (GnuPG 2.4.9 /
+    libgcrypt 1.12.2) exit `1` with `BADSIG BAA929FF1A7ECACE`.
+  - Pure-Python RFC 4880 v4 packet inspection (independent of GnuPG) shows **two**
+    RFC 4880 §7.1 violations in the clearsigned `InRelease` signature packet
+    (`ctb=0x89`, `ver=4`, `pubalgo=1`, `hashalgo=10`, `created=1798154194`, `left16=8748`):
+    1. `sigtype = 0x00` (binary document) instead of `0x01` (canonical text document).
+    2. Raw LF line endings hashed (`Release[:-1]`, 2,123 bytes) instead of CRLF.
+       (Omitting the final newline before `-----BEGIN PGP SIGNATURE-----` is normal
+       for clearsign per RFC 4880 §7.1; a control `gpg --clearsign --digest-algo SHA512`
+       emits `sigtype=0x01` and hashes `Release[:-1]` with CRLF.)
+  - In a throwaway `debian:trixie` container:
+    - `apt 3.0.4` with `sqv 1.3.0` (`sequoia-openpgp 2.0.0`): **`apt-get update` succeeds**
+      on `InRelease` and loads both `amd64` and `arm64` `Packages`.
+    - `sqv --cleartext --output ... InRelease`: exits `0` with
+      `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`.
+    - This explains why the defect went unnoticed on newer Debian/Ubuntu systems
+      using `sqv` while breaking GnuPG (`gpg`/`gpgv`).
 - `dists/stable/Release`: HTTP 200 (2,124 bytes,
   `Last-Modified: Thu, 24 Dec 2026 23:18:01 GMT`).
-- `dists/stable/Release.gpg`: HTTP 200 (833 bytes, signature timestamp `1798154193`).
-  - `gpg --verify Release.gpg Release` exits `0` with `GOODSIG` and
-    `VALIDSIG 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`.
+- `dists/stable/Release.gpg`: HTTP 200 (833 bytes, `sigtype=0x00`, `hashalgo=10`,
+  `created=1798154193`, `left16=561b`).
+  - `gpg --verify Release.gpg Release`, `gpgv`, and `sqv Release.gpg Release` all
+    succeed over the full 2,124-byte `Release` (with trailing `\n`).
 - `Release` headers remain stable across `2026-12-05` and `2026-12-26`:
   `Suite: stable`, `Codename: stable`, `Origin: Anthropic`, `Label: Anthropic`,
   `Components: main`, `Architectures: amd64 arm64`,
   `Valid-Until: Sat, 23 Jan 2027 23:15:59 UTC`.
-- Latest `amd64` version in `main/binary-amd64/Packages.gz`: `20.3155.1`
+- Latest version in both `amd64` and `arm64` `Packages.gz`: `20.3155.1`
   (up from `18.35363.2` on `2026-12-05` and `19.9903.1` in scheduled smoke-test
   run `49427466071` on `2026-12-15`).
 - Scheduled `upstream-smoke-test.yml` run `50817151482` (`2026-12-21`) failed on
   both `amd64` and `arm64` with `error: the InRelease signature check failed`.
 
-Decision:
+Resolution:
 
-- Keep strict fail-closed verification (fallback to `Release` + `Release.gpg`
-  only on HTTP 404, never on `BADSIG`) and track upstream recovery in issue #55.
+- Keep **no** fallback from a bad `InRelease` to detached `Release` + `Release.gpg`
+  (HTTP 404 remains the only detached fallback).
+- When `gpg --decrypt InRelease` fails solely with `BADSIG` for the pinned key
+  ID (no `NO_PUBKEY`, expiration, revocation, or `ERRSIG` statuses),
+  `verify_inrelease` strictly validates a single-packet OpenPGP v4 `sigtype=0x00`
+  SHA-2 LF clearsign envelope (no CR, only `Hash:` headers, no dash-escaping, no
+  trailing bytes, canonical base64, single signature packet, CRC24 syntax checked
+  in Python and checksum verified by `gpg --verify`) and verifies the exact
+  extracted body bytes with `gpg --verify --` against the pinned `KEY_FINGERPRINT`
+  (`GOODSIG` + primary `VALIDSIG`), printing a warning to stderr. Standard
+  `gpg --decrypt` remains the primary path and will succeed cleanly with no
+  warning once Anthropic switches `InRelease` to `sigtype=0x01` + CRLF. Tracked
+  in issue #55.
