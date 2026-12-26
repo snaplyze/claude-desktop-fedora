@@ -193,7 +193,7 @@ claude-update verify-upstream --download
 
 При установке включается `claude-update.timer` (проверка раз в сутки через `systemd --user`).
 
-- **Режим уведомлений (по умолчанию):** отправляет уведомление с кнопкой **Update** через временный юнит `systemd-run --user`. При отсутствии `systemd-run` откатывается к обычному уведомлению, а без активного демона уведомлений тихо пропускает шаг.
+- **Режим уведомлений (по умолчанию):** отправляет уведомление с кнопкой **Update** через временный юнит `systemd-run --user`. Нажатие **Update** запускает `claude-update update` в фоне и присылает итоговое уведомление. При отсутствии `systemd-run` откатывается к обычному уведомлению, а без активного демона уведомлений тихо пропускает шаг.
 - **Автоматическая установка:** команда `claude-update config --auto-update on` включает фоновую установку новых версий без подтверждения.
 - **Обновление без прерывания работы:** предыдущая версия остаётся рядом с новой (а каталоги запущенных версий никогда не удаляются), поэтому открытое окно Claude Desktop стабильно дорабатывает до перезапуска.
 
@@ -245,6 +245,7 @@ claude-update uninstall --self
 - **Офлайн-набор тестов:** юнит- и интеграционные тесты на локальном мок-репозитории APT с одноразовой Ed25519-подписью на `127.0.0.1` под Python `3.10`–`3.15` ([ci.yml](.github/workflows/ci.yml)).
 - **Статический анализ и линтеры:** `ruff`, `shellcheck`, `bash -n`, а также GitHub CodeQL для Python и GitHub Actions ([codeql.yml](.github/workflows/codeql.yml)).
 - **Еженедельный мониторинг upstream:** workflow по расписанию запускает `claude-update verify-upstream --download` против `downloads.claude.ai`, чтобы заранее выявлять изменения формата пакетов ([upstream-smoke-test.yml](.github/workflows/upstream-smoke-test.yml)).
+- **Трекер:** открытые задачи, планы, аудиты, вехи и гипотезы ведутся в [GitHub Issues](https://github.com/snaplyze/claude-desktop-fedora/issues); локальные файлы планов и аудитов в репозитории не хранятся.
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
@@ -254,7 +255,7 @@ make check
 > [!NOTE]
 > Claude Desktop для Linux — бета-версия Anthropic. Если раскладка пакета изменится, `claude-update` откажется от установки вместо догадок.
 
-**Документация:** [Архитектура](docs/ARCHITECTURE.md) · [Заметки по upstream](docs/UPSTREAM-NOTES.md) · [Changelog](CHANGELOG.md) · [Вклад в проект](CONTRIBUTING.md) · [Политика безопасности](SECURITY.md) · [Релизы](docs/RELEASING.md)
+**Документация:** [Архитектура](docs/ARCHITECTURE.md) · [Заметки по upstream](docs/UPSTREAM-NOTES.md) · [Changelog](CHANGELOG.md) · [Вклад в проект](CONTRIBUTING.md) · [Политика безопасности](SECURITY.md) · [Релизы](docs/RELEASING.md) · [Issues](https://github.com/snaplyze/claude-desktop-fedora/issues)
 
 ---
 

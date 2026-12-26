@@ -3,16 +3,22 @@
 ## Сведения о проекте
 
 - Назначение и пользователи: локальный пользовательский установщик и обновлятор официального Claude Desktop от Anthropic для Fedora (включая Atomic-редакции) без root, наслоения пакетов и переупаковки бинарников.
-- Команды (подтверждены запуском): быстрый сигнал — `make lint` (~0.2 с: `py_compile`, `ruff check .`, `shellcheck -S info install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`) и один тест `python3 -m unittest discover -s tests -k <name> -v` (~0.1 с); полная обязательная проверка — `make check` (~9 с: `make lint` + 190 офлайн-тестов `unittest`; CI проверяет Python 3.10–3.15).
+- Команды (подтверждены запуском): быстрый сигнал — `make lint` (~0.2 с: `py_compile`, `ruff check .`, `shellcheck -S info install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`) и один тест `python3 -m unittest discover -s tests -k <name> -v` (~0.1 с); полная обязательная проверка — `make check` (~9 с: `make lint` + 198 офлайн-тестов `unittest`; CI проверяет Python 3.10–3.15).
 - Неочевидные соглашения и инварианты: цепочка доверия закреплена по `KEY_FINGERPRINT` в коде без переопределения через env/флаги (только `Upstream` в тестах); только HTTPS и редиректы на HTTPS; для правок безопасности тест должен доказать падение при сломанной проверке; без новых runtime-зависимостей (только stdlib Python 3.10+ и `gpg`); путь к репозиторию может содержать кириллицу — всегда брать пути в кавычки в shell.
 - Ловушки: тест `test_no_leftovers_from_the_template` запрещает упоминать имя проекта-шаблона во всех файлах репозитория кроме `NOTICE.md`, `LICENSE` и самого теста; `VERSION` в `claude-update` обязан совпадать с первой датированной секцией `CHANGELOG.md` (после `## [Unreleased]`); нельзя запускать `claude-update install/timer/uninstall` против реального `$HOME` (использовать `HOME=$(mktemp -d)` или тесты; `systemctl --user` всегда обращается к реальной сессии); о поведении upstream Anthropic не гадать — замерять и фиксировать в `docs/UPSTREAM-NOTES.md`.
-- Место плана: `docs/PROGRESS.md` (состояние по фазам; архитектура и цепочка доверия — в `docs/ARCHITECTURE.md`).
-- CI (обнаружено, 2026-12-05): hosted (`ubuntu-latest` и `ubuntu-24.04-arm` для smoke-test; self-hosted раннеров репозитория нет, владелец — личный аккаунт без организации; `.github/workflows/ci.yml` запускает `make lint` на Python 3.15 и `make test` на Python 3.10–3.15).
+- Трекер задач (единственный реестр; обнаружено, 2026-12-26): GitHub Issues и Milestones — https://github.com/snaplyze/claude-desktop-fedora/issues ; локальные планы/аудиты/TODO/дорожные карты/матрицы/гипотезы/журналы хода в репозитории не создавать. Завершённая история остаётся в Git и закрытых задачах/PR; вечные факты — в `AGENTS.md`, `README*.md`, `docs/ARCHITECTURE.md`, `docs/UPSTREAM-NOTES.md`, `docs/RELEASING.md`, `CONTRIBUTING.md`.
+- Возможности трекера (обнаружено, 2026-12-26): публичный репозиторий; Issues включены, типы `Task`/`Bug`/`Feature`; Milestones; подзадачи и зависимости (`blocked-by`/`blocking`) доступны; шаблоны — `.github/ISSUE_TEMPLATE/*` и `.github/PULL_REQUEST_TEMPLATE.md`. Метки: `accessibility`, `bug`, `documentation`, `duplicate`, `enhancement`, `good first issue`, `help wanted`, `invalid`, `question`, `wontfix`, `dependencies`, `python`, `github-actions`; отдельных меток `idea`/`hypothesis`/приоритета нет — новые метки не создавать без решения владельца, гипотезы помечать `question` и префиксом `HYP-*`, приоритет и зависимости указывать в теле.
+- Автотриггеры (обнаружено, 2026-12-26): закрытие задач/вех или изменение меток не запускает релиз или workflow; `release.yml` — только push тега по фильтру `v[0-9]+.[0-9]+.[0-9]+`, `upstream-smoke-test.yml` — расписание (пн 06:00 UTC) и `workflow_dispatch`, CI — push/PR/`workflow_dispatch`, CodeQL — push/PR/расписание/`workflow_dispatch`. Срок вехи ставить только по решению владельца.
+- CI (обнаружено, 2026-12-26): hosted (`ubuntu-latest` и `ubuntu-24.04-arm` для smoke-test; self-hosted раннеров репозитория нет, владелец — личный аккаунт без организации; `.github/workflows/ci.yml` запускает `make lint` на Python 3.15 и `make test` на Python 3.10–3.15); ruleset `Protect main` требует `Lint`, `Tests (Python 3.10)`…`Tests (Python 3.15)`, `Analyze (python)`, `Analyze (actions)`; GitHub `Immutable releases` и `Immutable release tags` включены.
 - Оркестрация (обнаружено, 2026-12-05): встроенные подагенты (в проекте ролей и расширений нет; в пользовательской области, недоступной другим участникам: `agy` — встроенные подагенты `research`/`self`/`browser`, `define_subagent`, `run_workflow`, плагин `swarm` и глобальные навыки; `opencode` — встроенные подагенты `general`/`explore`, `subagent_depth=2` и глобальные навыки).
 - Оркестрация (владелец): использовать доступных подагентов среды, без них работать самому.
 - Доступ (обнаружено, 2026-12-05): полный неинтерактивный в области пользователя (в проекте настроек клиентов нет; `agy` — `toolPermission=always-proceed`, `agentMode=accept-edits`, `allowNonWorkspaceAccess=true`, `artifactReviewPolicy=always-proceed`, `permissions.allow=*`; `opencode` — пользовательские `permissions` `allow=*`, `cli.json` `session.permissions=autoaccept` и обёртка `opencode-full` с `--auto`); секреты: чтение не ограничено, область пользователя (в `agy` нет `deny`/`ask` и чтение фиктивного `.env`-файла прошло; в `opencode` правила `read *.env` и `read *.env.*` разрешены после базовых `ask`).
 - Доступ (владелец): полный неинтерактивный доступ ко всему, включая секреты, в области пользователя (не записывая в проект); режим только флагом — через пользовательскую обёртку.
-- Решения и исключения владельца: вне прямого поручения на публикацию не выполнять `git push`, тегирование, публикацию релизов и запись на GitHub; в `opencode` глобально запрещён платный инструмент `exa_agent_run` (`deny` в пользовательской конфигурации).
+- Решения и исключения владельца:
+  - вне прямого поручения на публикацию не выполнять `git push`, тегирование, публикацию релизов и запись на GitHub; в `opencode` глобально запрещён платный инструмент `exa_agent_run` (`deny` в пользовательской конфигурации);
+  - релизная поставка: `uninstall.sh` сохранён и публикуется в релизных ассетах/`SHA256SUMS`, GitHub `Immutable releases` и `Immutable release tags` включены; настройки GitHub менять только по прямому поручению;
+  - уведомления об обновлениях: клик по кнопке `Update` запускает фоновое `claude-update update` и присылает итоговое уведомление;
+  - проверка Cowork: реальная раскладка пакетов через `dnf5 repoquery`, симуляция Fedora Atomic в `podman` и unit-тесты.
 
 ---
 
@@ -25,6 +31,9 @@ User-local installer and updater for Anthropic's official Claude Desktop on Fedo
 - `install.sh`, `uninstall.sh`: bootstrap shims (download CLI, verify SHA256SUMS, run it).
 - `tests/support.py`: mock signed APT repo (throwaway ed25519 key) served on 127.0.0.1.
 - `docs/ARCHITECTURE.md`: trust chain, install layout, flows. Read it before changing behaviour.
+- `docs/RELEASING.md`: tag and release workflow.
+- `docs/UPSTREAM-NOTES.md`: measured Anthropic upstream and desktop facts; update when measurements change.
+- GitHub Issues and Milestones (`https://github.com/snaplyze/claude-desktop-fedora/issues`): the only registry for tasks, plans, audits, hypotheses, and status.
 - `NOTICE.md`: credits to the projects this was derived from.
 
 ## Commands
@@ -66,6 +75,9 @@ Authenticity rests on a signing-key fingerprint pinned in the code, not on TLS o
   `claude-update` must match the newest dated CHANGELOG section below `## [Unreleased]`
   (enforced by tests and `release.yml`).
 - Keep the diff focused. No speculative abstractions, no new files unless needed.
+- Plans, audits, hypotheses, TODO/roadmap/matrices, and progress logs live only in GitHub
+  Issues/Milestones with evidence, boundaries, acceptance, and dependencies — never in
+  repository files. Completed history stays in Git and closed issues/PRs.
 - A test fails if any file other than NOTICE.md, LICENSE and the test itself mentions the
   project this one was modelled on. Credit it only in NOTICE.md.
 
@@ -85,8 +97,10 @@ Authenticity rests on a signing-key fingerprint pinned in the code, not on TLS o
 
 ## Working agreement
 
-- Explore and plan before editing. For anything non-trivial write the plan down first.
-- Keep `docs/PROGRESS.md` current (done / in progress / next / open questions). Re-read it at the
-  start of a session and after any context reset.
+- Explore and plan before editing. For anything non-trivial write the plan and acceptance in a
+  GitHub issue or milestone first.
+- Keep the relevant GitHub issue/milestone current with status, evidence, blockers, and PR/SHA;
+  re-read it at the start of a session and after any context reset. Do not create local plan or
+  audit files.
 - Report in Russian, code/comments/commits/docs in English. Never write "works" without having run it.
   Separate "verified on this machine" from "assumption".
