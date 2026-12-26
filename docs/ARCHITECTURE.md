@@ -88,6 +88,17 @@ leave the app are skipped; setuid/setgid bits are dropped; total size is capped.
 
 Any failure before step 4 leaves the existing installation as it was.
 
+## Automatic updates
+
+`claude-update.timer` runs `claude-update background-check` daily via `systemd --user`.
+With `auto_update` off, the check sends a notification with an `Update` action
+(`notify-send -A update=Update`) through a transient `systemd-run --user` unit
+(`claude-update-notify.service`); clicking **Update** runs the locked update path in the
+background and sends a follow-up notification with the installed version or failure
+message. With `auto_update` on, the background check installs through the same locked path
+and notifies only when a version was actually installed. A `notified` state marker
+suppresses repeated notifications for the same version, and no-op checks stay quiet.
+
 ## Testing
 
 `tests/support.py` builds a real signed APT repository (throwaway ed25519 key, `ar`

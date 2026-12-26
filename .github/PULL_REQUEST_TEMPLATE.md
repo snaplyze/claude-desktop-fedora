@@ -4,7 +4,7 @@
 
 ## Related issue
 
-<!-- Closes #123, or "N/A" for small cleanup. -->
+<!-- Closes #123. Planned work and open tasks live in GitHub Issues/Milestones; do not add local plan files. -->
 
 ## Type of change
 
