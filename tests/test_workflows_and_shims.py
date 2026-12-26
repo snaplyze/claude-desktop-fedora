@@ -59,11 +59,17 @@ class WorkflowTests(unittest.TestCase):
                         with self.subTest(workflow=path.name):
                             self.assertIs(step["with"]["persist-credentials"], False)
 
-    def test_release_is_tag_triggered_and_ships_checksums(self) -> None:
+    def test_release_is_upstream_driven_and_ships_checksums(self) -> None:
         wf = load(WORKFLOWS / "release.yml")
-        self.assertEqual(wf["on"]["push"]["tags"], ["v[0-9]+.[0-9]+.[0-9]+"])
-        self.assertEqual(sorted(wf["jobs"].keys()), ["publish", "validate", "verify"])
-        self.assertEqual(sorted(wf["jobs"]["publish"]["needs"]), ["validate", "verify"])
+        self.assertIn("schedule", wf["on"])
+        self.assertIn("workflow_dispatch", wf["on"])
+        self.assertEqual(wf["on"]["push"]["branches"], ["main"])
+        self.assertIn(".github/scripts/auto-release.py", wf["on"]["push"]["paths"])
+        self.assertEqual(wf["concurrency"], {"group": "release", "cancel-in-progress": False})
+        self.assertEqual(sorted(wf["jobs"].keys()), ["plan", "publish", "stage", "verify"])
+        self.assertEqual(sorted(wf["jobs"]["publish"]["needs"]), ["plan", "stage", "verify"])
+        self.assertEqual(wf["jobs"]["stage"]["needs"], "plan")
+        self.assertEqual(wf["jobs"]["verify"]["needs"], "plan")
         self.assertEqual(
             wf["jobs"]["verify"]["strategy"]["matrix"]["python-version"],
             ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
@@ -75,24 +81,179 @@ class WorkflowTests(unittest.TestCase):
         )
         text = (WORKFLOWS / "release.yml").read_text()
         for needle in (
+            "auto-release.py resolve",
+            "auto-release.py plan",
+            "auto-release.py stage",
+            "auto-release.py notes",
             "claude-update",
             "install.sh",
             "uninstall.sh",
             "SHA256SUMS",
             "sha256sum -c --strict",
             "--notes-file",
+            "--target \"$TARGET_SHA\"",
         ):
             self.assertIn(needle, text)
         self.assertNotIn("--generate-notes", text)
         # Single staging point in release.yml.
-        self.assertEqual(
-            text.count("sha256sum claude-update install.sh uninstall.sh > SHA256SUMS"), 1
-        )
+        self.assertEqual(text.count("auto-release.py stage"), 1)
 
-    def test_release_checks_version_and_changelog(self) -> None:
-        text = (WORKFLOWS / "release.yml").read_text()
-        self.assertIn("VERSION", text)
-        self.assertIn("CHANGELOG.md", text)
+    def test_auto_release_script_plan_stage_notes_and_resolve(self) -> None:
+        import importlib.util
+        import json
+        import sys
+
+        if __package__:
+            from .support import MockRepo, cli
+        else:
+            from support import MockRepo, cli
+
+        script_path = ROOT / ".github" / "scripts" / "auto-release.py"
+        spec = importlib.util.spec_from_file_location("auto_release_test", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["auto_release_test"] = mod
+        spec.loader.exec_module(mod)
+
+        # 1) Plan: fresh upstream version -> v20.3155.1 (latest over v0.2.2).
+        fp = mod.compute_fingerprint(ROOT, "20.3155.1", "20.3155.1")
+        self.assertRegex(fp, r"^[0-9a-f]{64}\Z")
+        self.assertNotEqual(fp, mod.compute_fingerprint(ROOT, "20.3155.2", "20.3155.2"))
+        plan_new = mod.choose_release(
+            "20.3155.1",
+            "20.3155.1",
+            [{"tag_name": "v0.2.2", "draft": False, "prerelease": False, "body": "old"}],
+            fp,
+        )
+        self.assertTrue(plan_new.build)
+        self.assertEqual((plan_new.tag, plan_new.revision, plan_new.is_latest), ("v20.3155.1", 0, True))
+
+        # 2) Same fingerprint marker -> skip; changed payload -> .1 revision; draft ignored.
+        notes = mod.render_notes(
+            amd64_version="20.3155.1",
+            arm64_version="20.3155.1",
+            tag="v20.3155.1",
+            fingerprint=fp,
+        )
+        self.assertIn(f"<!-- claude-desktop-fedora-fingerprint: {fp} -->", notes)
+        self.assertIn("uninstall.sh", notes)
+        existing_same = [
+            {"tag_name": "v20.3155.1", "draft": False, "prerelease": False, "body": notes},
+            {"tag_name": "v20.3155.1.1", "draft": True, "prerelease": False, "body": "draft"},
+        ]
+        plan_skip = mod.choose_release("20.3155.1", "20.3155.1", existing_same, fp)
+        self.assertFalse(plan_skip.build)
+        self.assertEqual(plan_skip.tag, "v20.3155.1")
+
+        fp2 = "f" * 64
+        plan_rev = mod.choose_release("20.3155.1", "20.3155.1", existing_same, fp2)
+        self.assertTrue(plan_rev.build)
+        self.assertEqual((plan_rev.tag, plan_rev.revision, plan_rev.is_latest), ("v20.3155.1.1", 1, True))
+
+        # 3) Backport below existing published version -> is_latest=False.
+        plan_backport = mod.choose_release(
+            "19.9903.1",
+            "19.9903.1",
+            [{"tag_name": "v20.3155.1.1", "draft": False, "prerelease": False, "body": notes}],
+            fp2,
+        )
+        self.assertTrue(plan_backport.build)
+        self.assertFalse(plan_backport.is_latest)
+
+        # 4) Architecture mismatch rejected loudly.
+        with self.assertRaises(mod.ReleaseAutomationError):
+            mod.choose_release("20.3155.1", "20.3155.2", [], fp)
+
+        # 5) Stage stamps 4-component VERSION into dist/claude-update only (in-repo untouched).
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "dist"
+            orig_cli = CLI_PATH.read_bytes()
+            mod.stage_release(ROOT, "20.3155.1.1", out_dir)
+            self.assertEqual(CLI_PATH.read_bytes(), orig_cli)
+            self.assertEqual(
+                sorted(p.name for p in out_dir.iterdir()),
+                ["SHA256SUMS", "claude-update", "install.sh", "uninstall.sh"],
+            )
+            staged = (out_dir / "claude-update").read_text(encoding="utf-8")
+            self.assertIn('VERSION = "20.3155.1.1"', staged)
+            self.assertIsNotNone(cli.CLI_VERSION_RE.search(staged))
+            proc = subprocess.run(
+                [sys.executable, str(out_dir / "claude-update"), "--version"],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), "claude-update 20.3155.1.1")
+            sum_lines = (out_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                [line.split()[1] for line in sum_lines],
+                ["claude-update", "install.sh", "uninstall.sh"],
+            )
+            # Verify --plan CLI output against JSON array.
+            rel_file = Path(tmp) / "releases.json"
+            rel_file.write_text(json.dumps([existing_same]), encoding="utf-8")
+            self.assertEqual(len(mod._flatten_releases(json.loads(rel_file.read_text()))), 2)
+
+        # 6) Resolve verifies real signed MockRepo (amd64+arm64) and fails closed on bad InRelease.
+        import hashlib
+
+        if __package__:
+            from .support import cached_gpg_key
+        else:
+            from support import cached_gpg_key
+
+        repo_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(repo_tmp.cleanup)
+        key = cached_gpg_key("auto-release-signer")
+        repo = MockRepo(Path(repo_tmp.name), key)
+        self.addCleanup(repo.close)
+
+        def publish_dual(amd64_ver: str, arm64_ver: str, *, bad_inrelease: bool = False) -> None:
+            sha_lines = []
+            for arch, ver in (("amd64", amd64_ver), ("arm64", arm64_ver)):
+                pkg_text = (
+                    f"Package: claude-desktop\nVersion: {ver}\nArchitecture: {arch}\n"
+                    f"Filename: pool/main/c/claude-desktop/claude-desktop_{ver}_{arch}.deb\n"
+                    f"Size: 100\nSHA256: {'0' * 64}\n"
+                ).encode()
+                pdir = repo.root / f"dists/stable/main/binary-{arch}"
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "Packages").write_bytes(pkg_text)
+                (pdir / "Packages.gz").unlink(missing_ok=True)
+                sha_lines.append(
+                    f" {hashlib.sha256(pkg_text).hexdigest()} {len(pkg_text)} "
+                    f"main/binary-{arch}/Packages\n"
+                )
+            release = (
+                f"Origin: Mock\nSuite: stable\nValid-Until: {repo.valid_until}\nSHA256:\n"
+                + "".join(sha_lines)
+            )
+            dists = repo.root / "dists/stable"
+            raw = release.encode()
+            (dists / "Release").write_bytes(raw)
+            (dists / "Release.gpg").write_bytes(key.detach_sign(raw))
+            signed = key.clearsign(release)
+            if bad_inrelease:
+                signed = signed.replace("Origin: Mock", "Origin: Evil")
+            (dists / "InRelease").write_text(signed, encoding="utf-8")
+
+        upstream = cli.Upstream(
+            repo_url=repo.url,
+            key_url=f"{repo.url}/key.asc",
+            key_fingerprint=key.fingerprint,
+            allow_insecure=True,
+        )
+        publish_dual("20.3155.1", "20.3155.1")
+        self.assertEqual(mod.resolve_versions(cli, upstream), ("20.3155.1", "20.3155.1"))
+
+        publish_dual("20.3155.2", "20.3155.1")
+        with self.assertRaises(mod.ReleaseAutomationError):
+            mod.resolve_versions(cli, upstream)
+
+        # Bad InRelease must fail closed even when valid Release + Release.gpg exist beside it.
+        publish_dual("20.3155.1", "20.3155.1", bad_inrelease=True)
+        with self.assertRaises(cli.UpdateError):
+            mod.resolve_versions(cli, upstream)
 
     def test_smoke_test_runs_on_a_schedule_against_the_real_repo(self) -> None:
         wf = load(WORKFLOWS / "upstream-smoke-test.yml")
@@ -219,63 +380,6 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(bad_changelog=bad_changelog), self.assertRaises(ValueError):
                 self._newest_changelog_version(bad_changelog)
 
-    def test_release_validate_changelog_script(self) -> None:
-        import sys
-
-        wf = load(WORKFLOWS / "release.yml")
-        step = next(
-            s
-            for s in wf["jobs"]["validate"]["steps"]
-            if s["name"] == "Validate tag, ancestry, CLI version, and changelog"
-        )
-        py_match = re.search(r"<<'PY'\n(.*?)\nPY\s*$", step["run"], re.DOTALL)
-        self.assertIsNotNone(py_match)
-        assert py_match is not None
-        script = py_match.group(1)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            shutil.copy(CLI_PATH, work / "claude-update")
-            version_match = re.search(r'^VERSION = "([^"]+)"', CLI_PATH.read_text(), re.MULTILINE)
-            assert version_match is not None
-            ver = version_match.group(1)
-
-            # Valid changelog extracts notes cleanly.
-            (work / "CHANGELOG.md").write_text(
-                f"# Changelog\n\n## [Unreleased]\n\n- wip\n\n## [{ver}] - 2026-12-05\n\n### Added\n\n- Hello\n\n## [0.0.1] - 2026-01-01\n\n- Old\n",
-                encoding="utf-8",
-            )
-            notes = work / "dist/RELEASE_NOTES.md"
-            ok = subprocess.run(
-                [sys.executable, "-c", script, f"v{ver}", str(notes)],
-                cwd=work,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertEqual(notes.read_text(encoding="utf-8"), "### Added\n\n- Hello\n")
-
-            # Newer section on top, bad date, and empty release notes must all fail.
-            for label, content in (
-                (
-                    "newer_section_on_top",
-                    f"## [9.9.9] - 2026-12-06\n\n- new\n\n## [{ver}] - 2026-12-05\n\n- ok\n",
-                ),
-                ("bad_date", f"## [{ver}] - 2026-13-45\n\n- ok\n"),
-                ("empty_notes", f"## [{ver}] - 2026-12-05\n\n## [0.0.1] - 2026-01-01\n\n- old\n"),
-            ):
-                with self.subTest(case=label):
-                    (work / "CHANGELOG.md").write_text(content, encoding="utf-8")
-                    bad = subprocess.run(
-                        [sys.executable, "-c", script, f"v{ver}", str(notes)],
-                        cwd=work,
-                        text=True,
-                        capture_output=True,
-                        check=False,
-                    )
-                    self.assertNotEqual(bad.returncode, 0)
-
     def test_release_publish_script_idempotent_and_semver_latest(self) -> None:
         wf = load(WORKFLOWS / "release.yml")
         step = next(
@@ -304,7 +408,16 @@ if args[:2] == ["release", "view"]:
     if rel is None:
         sys.stderr.write("release not found\\n")
         sys.exit(1)
-    print(json.dumps(rel))
+    if "--jq" in args and args[args.index("--jq") + 1] == ".isDraft":
+        print("true" if rel.get("isDraft") else "false")
+    else:
+        print(json.dumps(rel))
+    sys.exit(0)
+
+if args[:2] == ["release", "delete"]:
+    tag = args[2]
+    state["releases"].pop(tag, None)
+    state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
 def collect_assets(rest):
@@ -312,7 +425,7 @@ def collect_assets(rest):
     i = 0
     while i < len(rest):
         tok = rest[i]
-        if tok in {"--title", "--notes-file"}:
+        if tok in {"--title", "--notes-file", "--target"}:
             i += 2
             continue
         if tok.startswith("-"):
@@ -332,18 +445,6 @@ if args[:2] == ["release", "create"]:
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
-if args[:2] == ["release", "upload"]:
-    tag = args[2]
-    assets = collect_assets(args[3:])
-    rel = state["releases"][tag]
-    by_name = {a["name"]: a for a in rel["assets"]}
-    for a in assets:
-        name = Path(a).name
-        by_name[name] = {"name": name, "state": "uploaded"}
-    rel["assets"] = list(by_name.values())
-    state_file.write_text(json.dumps(state), encoding="utf-8")
-    sys.exit(0)
-
 if args[:2] == ["release", "edit"]:
     tag = args[2]
     rel = state["releases"][tag]
@@ -352,23 +453,18 @@ if args[:2] == ["release", "edit"]:
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
-if args[:1] == ["api"]:
-    for t in state["published_tags"]:
-        print(t)
-    sys.exit(0)
-
 sys.stderr.write(f"unexpected gh args: {args!r}\\n")
 sys.exit(2)
 """
 
-        def run_publish(tag: str, initial_state: dict[str, Any]):
+        def run_publish(tag: str, initial_state: dict[str, Any], *, is_latest: str = "true"):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 dist = work / "dist"
                 dist.mkdir()
                 for name in ("claude-update", "install.sh", "uninstall.sh", "SHA256SUMS"):
                     (dist / name).write_text("dummy\n", encoding="utf-8")
-                (dist / "RELEASE_NOTES.md").write_text("### Added\n- notes\n", encoding="utf-8")
+                (dist / "RELEASE_NOTES.md").write_text("notes\n", encoding="utf-8")
                 fakebin = work / "bin"
                 fakebin.mkdir()
                 gh = fakebin / "gh"
@@ -385,6 +481,9 @@ sys.exit(2)
                     "GH_TOKEN": "test-token",
                     "GH_REPO": "snaplyze/claude-desktop-fedora",
                     "TAG": tag,
+                    "TITLE": f"Claude Desktop {tag.removeprefix('v')}",
+                    "IS_LATEST": is_latest,
+                    "TARGET_SHA": "a" * 40,
                     "MOCK_GH_STATE": str(state_file),
                     "MOCK_GH_LOG": str(log_file),
                 }
@@ -410,108 +509,66 @@ sys.exit(2)
             for n in ("SHA256SUMS", "claude-update", "install.sh", "uninstall.sh")
         ]
 
-        # 1) Fresh publish of multi-digit SemVer v0.10.0 over v0.9.0 -> --latest=true.
-        proc, calls = run_publish(
-            "v0.10.0", {"releases": {}, "published_tags": ["v0.9.0", "v99.0.0-rc1", "not-semver"]}
-        )
+        # 1) Fresh publish passes --draft, --target, --notes-file, then promotes with --latest=true.
+        proc, calls = run_publish("v20.3155.1", {"releases": {}}, is_latest="true")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(any(c[:2] == ["release", "create"] and "--notes-file" in c for c in calls))
-        self.assertEqual(
-            calls[-1],
-            ["release", "edit", "v0.10.0", "--tag", "v0.10.0", "--verify-tag", "--draft=false", "--latest=true"],
-        )
-
-        # 2) First release ever (empty published_tags) -> --latest=true.
-        proc, calls = run_publish("v0.1.0", {"releases": {}, "published_tags": []})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(
-            calls[-1],
-            ["release", "edit", "v0.1.0", "--tag", "v0.1.0", "--verify-tag", "--draft=false", "--latest=true"],
-        )
-
-        # 3) Idempotent retry over an existing draft -> upload --clobber + edit --notes-file, NO create.
-        proc, calls = run_publish(
-            "v0.2.0",
-            {
-                "releases": {"v0.2.0": {"isDraft": True, "assets": all_assets[:2]}},
-                "published_tags": ["v0.1.0"],
-            },
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(any(c[:2] == ["release", "create"] for c in calls))
-        self.assertTrue(any(c[:2] == ["release", "upload"] and "--clobber" in c for c in calls))
         self.assertTrue(
             any(
-                c == ["release", "edit", "v0.2.0", "--title", "v0.2.0", "--notes-file", "dist/RELEASE_NOTES.md"]
+                c[:2] == ["release", "create"]
+                and "--target" in c
+                and "--notes-file" in c
                 for c in calls
-            ),
-            calls,
+            )
         )
         self.assertEqual(
-            calls[-1],
-            ["release", "edit", "v0.2.0", "--tag", "v0.2.0", "--verify-tag", "--draft=false", "--latest=true"],
+            calls[-2],
+            ["release", "edit", "v20.3155.1", "--draft=false", "--latest=true"],
         )
 
-        # 4) Backport release v0.9.0 while v0.10.0 is already published -> --latest=false.
+        # 2) Stale draft is deleted before recreating (compatible with Immutable releases).
         proc, calls = run_publish(
-            "v0.9.0", {"releases": {}, "published_tags": ["v0.1.0", "v0.10.0"]}
+            "v20.3155.1",
+            {"releases": {"v20.3155.1": {"isDraft": True, "assets": all_assets[:2]}}},
+            is_latest="true",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(["release", "delete", "v20.3155.1", "--yes"], calls)
+        self.assertTrue(any(c[:2] == ["release", "create"] for c in calls))
+
+        # 3) Backport passes --latest=false.
+        proc, calls = run_publish("v19.9903.1", {"releases": {}}, is_latest="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(
-            calls[-1],
-            ["release", "edit", "v0.9.0", "--tag", "v0.9.0", "--verify-tag", "--draft=false", "--latest=false"],
+            calls[-2],
+            ["release", "edit", "v19.9903.1", "--draft=false", "--latest=false"],
         )
 
-        # 5) Transient gh release view API error must abort cleanly without creating a duplicate draft.
+        # 4) Transient gh release view error aborts without deleting or creating.
         proc, calls = run_publish(
-            "v0.2.0",
-            {"releases": {}, "published_tags": [], "view_error": "HTTP 502: Bad Gateway"},
+            "v20.3155.1", {"releases": {}, "view_error": "HTTP 502: Bad Gateway"}
         )
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("HTTP 502", proc.stderr)
-        self.assertFalse(any(c[:2] == ["release", "create"] for c in calls))
+        self.assertFalse(any(c[:2] in (["release", "create"], ["release", "delete"]) for c in calls))
 
-        # 6) Already-published release with all assets -> exits 0 with zero mutations.
+        # 5) Already-published release with all 4 uploaded assets -> no-op exit 0.
         proc, calls = run_publish(
-            "v0.2.0",
-            {
-                "releases": {"v0.2.0": {"isDraft": False, "assets": all_assets}},
-                "published_tags": ["v0.2.0"],
-            },
+            "v20.3155.1",
+            {"releases": {"v20.3155.1": {"isDraft": False, "assets": all_assets}}},
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([c[:2] for c in calls], [["release", "view"]])
 
-        # 7) Already-published release missing an asset or with a starter asset -> fails loudly.
+        # 6) Published release with missing or non-uploaded asset -> fails loudly.
         for bad_assets in (
             all_assets[:2],
             [*all_assets, {"name": "stray.bin", "state": "starter"}],
         ):
             proc, _ = run_publish(
-                "v0.2.0",
-                {
-                    "releases": {"v0.2.0": {"isDraft": False, "assets": bad_assets}},
-                    "published_tags": ["v0.2.0"],
-                },
+                "v20.3155.1",
+                {"releases": {"v20.3155.1": {"isDraft": False, "assets": bad_assets}}},
             )
             self.assertEqual(proc.returncode, 1)
             self.assertIn("unexpected assets", proc.stderr)
-
-        # 8) Draft with a lingering stray starter asset must NOT be promoted.
-        proc, calls = run_publish(
-            "v0.2.0",
-            {
-                "releases": {
-                    "v0.2.0": {
-                        "isDraft": True,
-                        "assets": [*all_assets, {"name": "stray.bin", "state": "starter"}],
-                    }
-                },
-                "published_tags": ["v0.1.0"],
-            },
-        )
-        self.assertEqual(proc.returncode, 1)
-        self.assertFalse(any("--draft=false" in c for c in calls))
 
 
 class ShimTests(unittest.TestCase):

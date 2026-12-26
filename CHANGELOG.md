@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Automate releases from verified upstream Anthropic versions via
+  `.github/scripts/auto-release.py` and `.github/workflows/release.yml`
+  (`v<X.Y.Z>` and `v<X.Y.Z>.<N>` revision tags, stamped `VERSION` in published
+  `claude-update`, single staging with `uninstall.sh` and `SHA256SUMS`,
+  4-tuple SemVer `--latest`, and Immutable Releases-compatible draft handling).
+- Accept 4-component revision versions (`X.Y.Z.N`) in `CLI_VERSION_RE` for
+  `claude-update self-update` log reporting.
+
 ### Fixed
 
 - Handle `ValueError` raised by `http.client.HTTPResponse.begin()` on Python
