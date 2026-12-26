@@ -1,4 +1,4 @@
-# Hash-pinned dependency for requirements-lint.txt; hashes from https://pypi.org/pypi/ruff/0.17.6/json
+# Hash-pinned dependency for requirements-lint.txt; hashes sourced from PyPI.
 ruff==0.17.8 \
     --hash=sha256:2d0b10cb54b8b27767f1d1e4380be7073e35782706b8558b647f06d81769182b \
     --hash=sha256:32e7799f9786c9247209890d60192fb13a79dba6fbf3563b4fa36e045e46ec4e \
