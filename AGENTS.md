@@ -3,12 +3,12 @@
 ## Сведения о проекте
 
 - Назначение и пользователи: локальный пользовательский установщик и обновлятор официального Claude Desktop от Anthropic для Fedora (включая Atomic-редакции) без root, наслоения пакетов и переупаковки бинарников.
-- Команды (подтверждены запуском): быстрый сигнал — `make lint` (~0.2 с: `py_compile`, `ruff check .`, `shellcheck -S info install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`) и один тест `python3 -m unittest discover -s tests -k <name> -v` (~0.1 с); полная обязательная проверка — `make check` (~9 с: `make lint` + 198 офлайн-тестов `unittest`; CI проверяет Python 3.10–3.15).
+- Команды (подтверждены запуском): быстрый сигнал — `make lint` (~0.2 с: `py_compile`, `ruff check .`, `shellcheck -S info install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`) и один тест `python3 -m unittest discover -s tests -k <name> -v` (~0.1 с); полная обязательная проверка — `make check` (~9 с: `make lint` + офлайн-тесты `unittest`; CI проверяет Python 3.10–3.15).
 - Неочевидные соглашения и инварианты: цепочка доверия закреплена по `KEY_FINGERPRINT` в коде без переопределения через env/флаги (только `Upstream` в тестах); только HTTPS и редиректы на HTTPS; для правок безопасности тест должен доказать падение при сломанной проверке; без новых runtime-зависимостей (только stdlib Python 3.10+ и `gpg`); путь к репозиторию может содержать кириллицу — всегда брать пути в кавычки в shell.
 - Ловушки: тест `test_no_leftovers_from_the_template` запрещает упоминать имя проекта-шаблона во всех файлах репозитория кроме `NOTICE.md`, `LICENSE` и самого теста; `VERSION` в `claude-update` обязан совпадать с первой датированной секцией `CHANGELOG.md` (после `## [Unreleased]`); нельзя запускать `claude-update install/timer/uninstall` против реального `$HOME` (использовать `HOME=$(mktemp -d)` или тесты; `systemctl --user` всегда обращается к реальной сессии); о поведении upstream Anthropic не гадать — замерять и фиксировать в `docs/UPSTREAM-NOTES.md`.
 - Трекер задач (единственный реестр; обнаружено, 2026-12-26): GitHub Issues и Milestones — https://github.com/snaplyze/claude-desktop-fedora/issues ; локальные планы/аудиты/TODO/дорожные карты/матрицы/гипотезы/журналы хода в репозитории не создавать. Завершённая история остаётся в Git и закрытых задачах/PR; вечные факты — в `AGENTS.md`, `README*.md`, `docs/ARCHITECTURE.md`, `docs/UPSTREAM-NOTES.md`, `docs/RELEASING.md`, `CONTRIBUTING.md`.
 - Возможности трекера (обнаружено, 2026-12-26): публичный репозиторий; Issues включены, типы `Task`/`Bug`/`Feature`; Milestones; подзадачи и зависимости (`blocked-by`/`blocking`) доступны; шаблоны — `.github/ISSUE_TEMPLATE/*` и `.github/PULL_REQUEST_TEMPLATE.md`. Метки: `accessibility`, `bug`, `documentation`, `duplicate`, `enhancement`, `good first issue`, `help wanted`, `invalid`, `question`, `wontfix`, `dependencies`, `python`, `github-actions`; отдельных меток `idea`/`hypothesis`/приоритета нет — новые метки не создавать без решения владельца, гипотезы помечать `question` и префиксом `HYP-*`, приоритет и зависимости указывать в теле.
-- Автотриггеры (обнаружено, 2026-12-26): закрытие задач/вех или изменение меток не запускает релиз или workflow; `release.yml` — только push тега по фильтру `v[0-9]+.[0-9]+.[0-9]+`, `upstream-smoke-test.yml` — расписание (пн 06:00 UTC) и `workflow_dispatch`, CI — push/PR/`workflow_dispatch`, CodeQL — push/PR/расписание/`workflow_dispatch`. Срок вехи ставить только по решению владельца.
+- Автотриггеры (обнаружено, 2026-12-26): закрытие задач/вех или изменение меток не запускает релиз или workflow; `release.yml` — расписание (`17 */4 * * *`), `workflow_dispatch` и push в `main` по `claude-update`, `install.sh`, `uninstall.sh`, `.github/scripts/auto-release.py`, `.github/workflows/release.yml` (авторелизы по upstream `v<X.Y.Z>` / `v<X.Y.Z>.<N>`, живой `resolve` заблокирован upstream `InRelease` `BADSIG` в #55), `upstream-smoke-test.yml` — расписание (пн 06:00 UTC) и `workflow_dispatch`, CI — push/PR/`workflow_dispatch`, CodeQL — push/PR/расписание/`workflow_dispatch`. Срок вехи ставить только по решению владельца.
 - CI (обнаружено, 2026-12-26): hosted (`ubuntu-latest` и `ubuntu-24.04-arm` для smoke-test; self-hosted раннеров репозитория нет, владелец — личный аккаунт без организации; `.github/workflows/ci.yml` запускает `make lint` на Python 3.15 и `make test` на Python 3.10–3.15); ruleset `Protect main` требует `Lint`, `Tests (Python 3.10)`…`Tests (Python 3.15)`, `Analyze (python)`, `Analyze (actions)`; GitHub `Immutable releases` и `Immutable release tags` включены.
 - Оркестрация (обнаружено, 2026-12-05): встроенные подагенты (в проекте ролей и расширений нет; в пользовательской области, недоступной другим участникам: `agy` — встроенные подагенты `research`/`self`/`browser`, `define_subagent`, `run_workflow`, плагин `swarm` и глобальные навыки; `opencode` — встроенные подагенты `general`/`explore`, `subagent_depth=2` и глобальные навыки).
 - Оркестрация (владелец): использовать доступных подагентов среды, без них работать самому.
@@ -31,7 +31,7 @@ User-local installer and updater for Anthropic's official Claude Desktop on Fedo
 - `install.sh`, `uninstall.sh`: bootstrap shims (download CLI, verify SHA256SUMS, run it).
 - `tests/support.py`: mock signed APT repo (throwaway ed25519 key) served on 127.0.0.1.
 - `docs/ARCHITECTURE.md`: trust chain, install layout, flows. Read it before changing behaviour.
-- `docs/RELEASING.md`: tag and release workflow.
+- `docs/RELEASING.md`: upstream-driven automated release workflow (`.github/scripts/auto-release.py`, `.github/workflows/release.yml`).
 - `docs/UPSTREAM-NOTES.md`: measured Anthropic upstream and desktop facts; update when measurements change.
 - GitHub Issues and Milestones (`https://github.com/snaplyze/claude-desktop-fedora/issues`): the only registry for tasks, plans, audits, hypotheses, and status.
 - `NOTICE.md`: credits to the projects this was derived from.
@@ -71,9 +71,10 @@ Authenticity rests on a signing-key fingerprint pinned in the code, not on TLS o
 - Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `ci:`, `refactor:`, `chore:`), small commits.
 - Every behaviour change comes with a test. For a security check, also prove the test bites:
   temporarily break the check and watch the test fail.
-- User-facing change means CHANGELOG.md (and README/ARCHITECTURE if relevant). `VERSION` in
-  `claude-update` must match the newest dated CHANGELOG section below `## [Unreleased]`
-  (enforced by tests and `release.yml`).
+- User-facing change means CHANGELOG.md (and README/ARCHITECTURE if relevant). The in-repo
+  `VERSION` in `claude-update` must match the newest dated CHANGELOG section below
+  `## [Unreleased]` (enforced by `test_version_matches_changelog`); automated releases stamp
+  `VERSION` only into the published `dist/claude-update` artifact (`X.Y.Z` or `X.Y.Z.N`).
 - Keep the diff focused. No speculative abstractions, no new files unless needed.
 - Plans, audits, hypotheses, TODO/roadmap/matrices, and progress logs live only in GitHub
   Issues/Milestones with evidence, boundaries, acceptance, and dependencies — never in

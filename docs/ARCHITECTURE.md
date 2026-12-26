@@ -99,6 +99,16 @@ message. With `auto_update` on, the background check installs through the same l
 and notifies only when a version was actually installed. A `notified` state marker
 suppresses repeated notifications for the same version, and no-op checks stay quiet.
 
+## Releases
+
+`.github/scripts/auto-release.py` and `.github/workflows/release.yml` automate releases
+from verified upstream Anthropic versions (`amd64` and `arm64` must match), tagging
+`v<X.Y.Z>` for new upstream releases and `v<X.Y.Z>.<N>` when installer assets change.
+Published `claude-update` artifacts stamp `VERSION` to match the release tag; all four
+assets (`claude-update`, `install.sh`, `uninstall.sh`, `SHA256SUMS`) are staged once,
+checked across Python `3.10`–`3.15`, and published via draft promotion compatible with
+GitHub Immutable Releases. See `docs/RELEASING.md` for details.
+
 ## Testing
 
 `tests/support.py` builds a real signed APT repository (throwaway ed25519 key, `ar`

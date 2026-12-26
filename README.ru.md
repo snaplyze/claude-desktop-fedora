@@ -245,6 +245,7 @@ claude-update uninstall --self
 - **Офлайн-набор тестов:** юнит- и интеграционные тесты на локальном мок-репозитории APT с одноразовой Ed25519-подписью на `127.0.0.1` под Python `3.10`–`3.15` ([ci.yml](.github/workflows/ci.yml)).
 - **Статический анализ и линтеры:** `ruff`, `shellcheck`, `bash -n`, а также GitHub CodeQL для Python и GitHub Actions ([codeql.yml](.github/workflows/codeql.yml)).
 - **Еженедельный мониторинг upstream:** workflow по расписанию запускает `claude-update verify-upstream --download` против `downloads.claude.ai`, чтобы заранее выявлять изменения формата пакетов ([upstream-smoke-test.yml](.github/workflows/upstream-smoke-test.yml)).
+- **Авторелизы по upstream:** релизы собираются и публикуются автоматически при выходе новых проверенных версий upstream (`v<X.Y.Z>`, либо `v<X.Y.Z>.<N>` при изменениях установщика) вместе с `SHA256SUMS` ([release.yml](.github/workflows/release.yml), [Релизы](docs/RELEASING.md)).
 - **Трекер:** открытые задачи, планы, аудиты, вехи и гипотезы ведутся в [GitHub Issues](https://github.com/snaplyze/claude-desktop-fedora/issues); локальные файлы планов и аудитов в репозитории не хранятся.
 
 ```bash
