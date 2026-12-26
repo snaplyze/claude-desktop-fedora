@@ -13,7 +13,7 @@
 **Пользовательский установщик и обновлятор официального Claude Desktop от Anthropic для Fedora (`x86_64` и `aarch64`)**
 *Закреплённый ключ OpenPGP · Атомарные обновления через симлинк · Нативный Wayland и интеграция с GNOME · Без root*
 
-[![Последний релиз](https://img.shields.io/github/v/release/snaplyze/claude-desktop-fedora?style=flat-square&label=release&color=D97757)](https://github.com/snaplyze/claude-desktop-fedora/releases/latest)
+[![Последний релиз](https://img.shields.io/github/v/release/snaplyze/claude-desktop-fedora?style=flat-square&label=release&color=D97757&logo=claude&logoColor=white)](https://github.com/snaplyze/claude-desktop-fedora/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/snaplyze/claude-desktop-fedora/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/snaplyze/claude-desktop-fedora/actions/workflows/ci.yml)
 [![CodeQL](https://img.shields.io/github/actions/workflow/status/snaplyze/claude-desktop-fedora/codeql.yml?branch=main&style=flat-square&label=CodeQL)](https://github.com/snaplyze/claude-desktop-fedora/actions/workflows/codeql.yml)
 [![Fedora Workstation & Atomic](https://img.shields.io/badge/Fedora-Workstation%20%26%20Atomic-3C6EB4?style=flat-square&logo=fedora&logoColor=white)](#fedora-atomic-и-cowork)
