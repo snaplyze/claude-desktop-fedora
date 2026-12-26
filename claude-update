@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import bz2
 import contextlib
 import fcntl
@@ -983,12 +984,157 @@ def _check_gpg_signature(
         )
 
 
-def verify_inrelease(gnupg: Path, inrelease: Path, output: Path, fingerprint: str) -> None:
-    """Check that the pinned key itself signed InRelease; write the signed text."""
-    proc = _run_gpg(
-        gnupg, "--status-fd", "1", "--output", str(output), "--yes", "--decrypt", str(inrelease)
+_BINARY_CSF_BEGIN = b"-----BEGIN PGP SIGNED MESSAGE-----\n"
+_BINARY_CSF_SIG_BEGIN = b"\n-----BEGIN PGP SIGNATURE-----\n"
+_BINARY_CSF_SIG_END = b"\n-----END PGP SIGNATURE-----"
+_ARMOR_HASH_RE = re.compile(rb"Hash: [A-Za-z0-9-]+\Z")
+_ARMOR_CRC_RE = re.compile(rb"=[A-Za-z0-9+/]{4}\Z")
+_SHA2_HASH_ALGOS = frozenset({8, 9, 10, 11})  # SHA-256, SHA-384, SHA-512, SHA-224
+_FATAL_GPG_STATUS = frozenset(
+    {"NO_PUBKEY", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "ERRSIG", "KEYEXPIRED", "KEYREVOKED"}
+)
+
+
+def _is_single_v4_binary_sig_packet(sig_body: bytes) -> bool:
+    """Return True iff armored signature body holds one OpenPGP v4 sigtype 0x00 SHA-2 packet."""
+    lines = sig_body.split(b"\n")
+    # RFC 4880 §6.2 mandates a blank line between armor headers (empty here) and base64.
+    if len(lines) < 3 or lines[0] != b"" or not _ARMOR_CRC_RE.fullmatch(lines[-1]):
+        return False
+    b64_lines = lines[1:-1]
+    if any(not line for line in b64_lines):
+        return False
+    raw_b64 = b"".join(b64_lines)
+    try:
+        pkt = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if base64.b64encode(pkt) != raw_b64 or len(pkt) < 8:
+        return False
+    ctb = pkt[0]
+    if ctb & 0xC0 == 0x80:
+        if ((ctb >> 2) & 0x0F) != 2:
+            return False
+        ltype = ctb & 0x03
+        if ltype == 0:
+            hdr_len, body_len = 2, pkt[1]
+        elif ltype == 1:
+            hdr_len, body_len = 3, int.from_bytes(pkt[1:3], "big")
+        elif ltype == 2:
+            hdr_len, body_len = 5, int.from_bytes(pkt[1:5], "big")
+        else:
+            return False
+    elif ctb & 0xC0 == 0xC0:
+        if (ctb & 0x3F) != 2:
+            return False
+        first = pkt[1]
+        if first < 192:
+            hdr_len, body_len = 2, first
+        elif first <= 223:
+            hdr_len, body_len = 3, ((first - 192) << 8) + pkt[2] + 192
+        elif first == 255:
+            hdr_len, body_len = 6, int.from_bytes(pkt[2:6], "big")
+        else:
+            return False
+    else:
+        return False
+    if body_len < 6 or hdr_len + body_len != len(pkt):
+        return False
+    return (
+        pkt[hdr_len] == 4
+        and pkt[hdr_len + 1] == 0x00
+        and pkt[hdr_len + 3] in _SHA2_HASH_ALGOS
     )
-    _check_gpg_signature(proc, fingerprint, "InRelease")
+
+
+def _is_pinned_badsig_only(stdout: str, fingerprint: str) -> bool:
+    """Return True iff gpg status reports only BADSIG for the pinned key ID."""
+    key_id = fingerprint[-16:].upper()
+    saw_badsig = False
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != "[GNUPG:]":
+            continue
+        if parts[1] in _FATAL_GPG_STATUS:
+            return False
+        if parts[1] == "BADSIG":
+            if len(parts) < 3 or parts[2].upper() != key_id:
+                return False
+            saw_badsig = True
+    return saw_badsig
+
+
+def _extract_binary_clearsign_inrelease(raw: bytes) -> tuple[bytes, bytes] | None:
+    """Strictly parse a Sequoia/APT-accepted LF InRelease carrying a sigtype 0x00 packet."""
+    if b"\r" in raw or not raw.startswith(_BINARY_CSF_BEGIN):
+        return None
+    rest = raw[len(_BINARY_CSF_BEGIN) :]
+    sep = rest.find(b"\n\n")
+    if sep == -1:
+        return None
+    hdr_lines = rest[:sep].split(b"\n")
+    if not hdr_lines or any(not _ARMOR_HASH_RE.fullmatch(line) for line in hdr_lines):
+        return None
+    after_hdr = rest[sep + 2 :]
+    if after_hdr.count(_BINARY_CSF_SIG_BEGIN) != 1 or after_hdr.count(_BINARY_CSF_SIG_END) != 1:
+        return None
+    signed_body, sig_tail = after_hdr.split(_BINARY_CSF_SIG_BEGIN, 1)
+    if not signed_body or any(line.startswith(b"-") for line in signed_body.split(b"\n")):
+        return None
+    if _BINARY_CSF_SIG_END not in sig_tail:
+        return None
+    sig_body, trailing = sig_tail.split(_BINARY_CSF_SIG_END, 1)
+    if trailing not in {b"", b"\n"}:
+        return None
+    if not _is_single_v4_binary_sig_packet(sig_body):
+        return None
+    sig_block = b"-----BEGIN PGP SIGNATURE-----\n" + sig_body + _BINARY_CSF_SIG_END + b"\n"
+    return signed_body, sig_block
+
+
+def verify_inrelease(
+    gnupg: Path,
+    inrelease: Path,
+    output: Path,
+    fingerprint: str,
+    *,
+    err: IO[str] | None = None,
+) -> None:
+    """Check that the pinned key itself signed InRelease; write the signed text."""
+    try:
+        proc = _run_gpg(
+            gnupg, "--status-fd", "1", "--output", str(output), "--yes", "--decrypt", str(inrelease)
+        )
+        if proc.returncode != 0 and _is_pinned_badsig_only(proc.stdout, fingerprint):
+            extracted = _extract_binary_clearsign_inrelease(inrelease.read_bytes())
+            if extracted is not None:
+                body, sig_block = extracted
+                sig_fd, sig_name = tempfile.mkstemp(
+                    prefix=".inrelease-", suffix=".sig", dir=inrelease.parent
+                )
+                sig_file = Path(sig_name)
+                try:
+                    with os.fdopen(sig_fd, "wb") as fh:
+                        fh.write(sig_block)
+                    output.write_bytes(body)
+                    proc = _run_gpg(
+                        gnupg, "--status-fd", "1", "--verify", "--", str(sig_file), str(output)
+                    )
+                    _check_gpg_signature(proc, fingerprint, "InRelease")
+                finally:
+                    with contextlib.suppress(OSError):
+                        sig_file.unlink()
+                print(
+                    "warning: InRelease uses binary signature type 0x00 (LF); "
+                    "verified directly against the pinned key",
+                    file=err if err is not None else sys.stderr,
+                )
+                return
+        _check_gpg_signature(proc, fingerprint, "InRelease")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            output.unlink()
+        raise
 
 
 def verify_release_detached(
@@ -1009,7 +1155,12 @@ def _decompress_packages_gz(path: Path) -> str:
 
 
 def resolve_latest(
-    upstream: Upstream, arch: str, work: Path, *, session: HttpSession | None = None
+    upstream: Upstream,
+    arch: str,
+    work: Path,
+    *,
+    session: HttpSession | None = None,
+    err: IO[str] | None = None,
 ) -> DebPackage:
     """Verify Anthropic's signed index and return the newest package in it."""
     with contextlib.ExitStack() as stack:
@@ -1060,7 +1211,7 @@ def resolve_latest(
                 )
                 verify_release_detached(gnupg, release_gpg, release, upstream.key_fingerprint)
             else:
-                verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint)
+                verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint, err=err)
         finally:
             run_command(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], timeout=15)
 
@@ -1116,7 +1267,7 @@ def resolve_latest(
 
 def fetch_latest(ctx: Ctx, *, session: HttpSession | None = None) -> DebPackage:
     with tempfile.TemporaryDirectory(prefix="claude-update-") as tmp:
-        return resolve_latest(ctx.upstream, deb_arch(), Path(tmp), session=session)
+        return resolve_latest(ctx.upstream, deb_arch(), Path(tmp), session=session, err=ctx.err)
 
 
 # ---------------------------------------------------------------------------

@@ -19,6 +19,11 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Strictly verify Sequoia/`apt 3.0`-compatible `InRelease` envelopes carrying a
+  single OpenPGP v4 binary-document signature (`sigtype=0x00` over LF bytes)
+  directly against the pinned `KEY_FINGERPRINT` when `gpg --decrypt` reports
+  `BADSIG`, emitting a warning on stderr and never falling back to detached
+  `Release` + `Release.gpg`.
 - Call `os.fchmod`, `flush()`, and `os.fsync` on the temporary file before
   `os.replace`, and `os.fsync` on the parent directory after `os.replace`, in
   `write_file_atomic` for crash/power-loss durability on `btrfs`.
