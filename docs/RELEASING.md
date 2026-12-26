@@ -57,12 +57,3 @@ Each release ships four assets: `claude-update`, `install.sh`, `uninstall.sh`, a
 > Note: `Immutable release tags` (`refs/tags/v*.*.*`) and GitHub `Immutable releases`
 > are enabled. Published releases and tags cannot be moved or overwritten; installer
 > fixes without a new upstream version produce a new `.N` revision tag instead.
-
-## Retiring pre-upstream releases
-
-Pre-upstream manual releases (`v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.2.2`) must remain
-published until the first upstream-driven release is live so
-`releases/latest/download/install.sh` never returns HTTP 404. Because `v0.2.0`–`v0.2.2`
-are immutable (`isImmutable: true`) and all four tags are protected by the
-`Immutable release tags` ruleset, deleting those old releases/tags requires an
-explicit owner action in GitHub settings after the first upstream release succeeds.

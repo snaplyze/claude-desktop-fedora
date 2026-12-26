@@ -362,8 +362,10 @@ class WorkflowTests(unittest.TestCase):
             import sys
 
             out_file = Path(tmp) / "smoke-output.txt"
+            hdr_file = Path(tmp) / "release-headers.txt"
             sum_file = Path(tmp) / "summary.md"
             out_file.write_text("ok\n~~~~~~\n```sh\nevil\n```\n", encoding="utf-8")
+            hdr_file.write_text("suite: stable\n~~~~~~~\n", encoding="utf-8")
             proc = subprocess.run(
                 [sys.executable, "-c", py_match.group(1)],
                 env={
@@ -371,6 +373,7 @@ class WorkflowTests(unittest.TestCase):
                     "SMOKE_OUTCOME": "success",
                     "SMOKE_ARCH": "arm64",
                     "SMOKE_OUTPUT": str(out_file),
+                    "RELEASE_HEADERS": str(hdr_file),
                     "GITHUB_STEP_SUMMARY": str(sum_file),
                 },
                 text=True,
@@ -381,6 +384,8 @@ class WorkflowTests(unittest.TestCase):
             summary = sum_file.read_text(encoding="utf-8")
             self.assertIn("~~~~~~~text\n", summary)
             self.assertIn("\n~~~~~~~\n", summary)
+            self.assertIn("### Verified Release headers", summary)
+            self.assertIn("~~~~~~~~text\n", summary)
 
     def test_cli_is_executable(self) -> None:
         self.assertTrue(CLI_PATH.stat().st_mode & stat.S_IXUSR)
