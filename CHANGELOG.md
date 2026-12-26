@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Handle `ValueError` raised by `http.client.HTTPResponse.begin()` on Python
+  3.14.11+ and 3.15.3+ for oversized `Content-Length` headers (exceeding the
+  integer string conversion limit), dropping the connection and raising
+  `UpdateError` (exit `1`) without retrying instead of crashing with a
+  traceback.
+
 ## [0.2.2] - 2026-12-06
 
 ### Fixed
