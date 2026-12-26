@@ -1,15 +1,80 @@
 name: Release
 
 on:
+  schedule:
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
   push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+    branches:
+      - main
+    paths:
+      - claude-update
+      - install.sh
+      - uninstall.sh
+      - .github/scripts/auto-release.py
+      - .github/workflows/release.yml
 
 permissions: {}
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  validate:
-    name: Validate, lint, and stage assets
+  plan:
+    name: Plan release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      revision: ${{ steps.plan.outputs.revision }}
+      amd64-version: ${{ steps.plan.outputs.amd64-version }}
+      arm64-version: ${{ steps.plan.outputs.arm64-version }}
+      fingerprint: ${{ steps.plan.outputs.fingerprint }}
+      title: ${{ steps.plan.outputs.title }}
+      is-latest: ${{ steps.plan.outputs.is-latest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Resolve verified upstream versions
+        id: resolve
+        run: python3 .github/scripts/auto-release.py resolve >> "$GITHUB_OUTPUT"
+
+      - name: List existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+
+      - name: Plan release
+        id: plan
+        env:
+          AMD64_VERSION: ${{ steps.resolve.outputs.amd64-version }}
+          ARM64_VERSION: ${{ steps.resolve.outputs.arm64-version }}
+        run: |
+          python3 .github/scripts/auto-release.py plan \
+            --amd64-version "$AMD64_VERSION" \
+            --arm64-version "$ARM64_VERSION" \
+            --releases "$RUNNER_TEMP/releases.json" >> "$GITHUB_OUTPUT"
+
+  stage:
+    name: Lint and stage assets
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -21,7 +86,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
@@ -34,103 +98,28 @@ jobs:
       - name: Install lint dependencies
         run: python -m pip install --require-hashes -r requirements-lint.txt
 
-      - name: Validate tag, ancestry, CLI version, and changelog
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag: $tag (expected vX.Y.Z)" >&2
-            exit 1
-          fi
-          if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
-            git fetch --no-tags origin main
-          fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
-            echo "Release commit ${GITHUB_SHA} is not an ancestor of refs/remotes/origin/main" >&2
-            exit 1
-          fi
-          python - "$tag" "dist/RELEASE_NOTES.md" <<'PY'
-          import datetime
-          import importlib.machinery
-          import importlib.util
-          import re
-          import sys
-          from pathlib import Path
-
-          tag = sys.argv[1]
-          notes_out = Path(sys.argv[2])
-          expected = tag.removeprefix("v")
-          loader = importlib.machinery.SourceFileLoader("claude_update", "claude-update")
-          spec = importlib.util.spec_from_loader("claude_update", loader)
-          assert spec is not None
-          mod = importlib.util.module_from_spec(spec)
-          sys.modules["claude_update"] = mod
-          loader.exec_module(mod)
-
-          if mod.VERSION != expected:
-              sys.exit(f"Tag {tag} does not match claude-update VERSION={mod.VERSION!r}")
-
-          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
-          start_idx = None
-          heading_line = None
-          for idx, line in enumerate(lines):
-              if re.match(r"^## \[", line):
-                  if line.strip() == "## [Unreleased]":
-                      continue
-                  start_idx = idx
-                  heading_line = line
-                  break
-
-          if start_idx is None or heading_line is None:
-              sys.exit("CHANGELOG.md is missing a dated release section")
-
-          match = re.match(
-              r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\] - ([0-9]{4}-[0-9]{2}-[0-9]{2})\Z",
-              heading_line,
-          )
-          if not match:
-              sys.exit(f"Newest CHANGELOG.md section heading is malformed: {heading_line!r}")
-
-          changelog_ver, changelog_date = match.groups()
-          try:
-              datetime.date.fromisoformat(changelog_date)
-          except ValueError as exc:
-              sys.exit(
-                  f"Newest CHANGELOG.md section has an invalid date {changelog_date!r}: {exc}"
-              )
-
-          if changelog_ver != expected:
-              sys.exit(
-                  f"Newest CHANGELOG.md section is {changelog_ver!r}, expected {expected!r} for tag {tag}"
-              )
-
-          body_lines = []
-          for line in lines[start_idx + 1 :]:
-              if line.startswith("## ["):
-                  break
-              body_lines.append(line)
-
-          body = "\n".join(body_lines).strip()
-          if not body:
-              sys.exit(f"CHANGELOG.md section for {expected} has no release notes")
-
-          notes_out.parent.mkdir(parents=True, exist_ok=True)
-          notes_out.write_text(body + "\n", encoding="utf-8")
-          print(
-              f"Verified tag {tag} matches VERSION={mod.VERSION} and newest CHANGELOG.md section ({changelog_date})"
-          )
-          PY
-
       - name: Run lint checks
         run: make lint PYTHON=python
 
-      - name: Stage assets and generate SHA256SUMS
+      - name: Stage assets, notes, and SHA256SUMS
         id: stage
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          AMD64_VERSION: ${{ needs.plan.outputs.amd64-version }}
+          ARM64_VERSION: ${{ needs.plan.outputs.arm64-version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
         run: |
-          mkdir -p dist
-          install -m 0755 claude-update dist/claude-update
-          install -m 0755 install.sh dist/install.sh
-          install -m 0755 uninstall.sh dist/uninstall.sh
-          (cd dist && sha256sum claude-update install.sh uninstall.sh > SHA256SUMS)
+          set -euo pipefail
+          rm -rf dist
+          python3 .github/scripts/auto-release.py stage --version "$VERSION" --out-dir dist
+          test "$(python3 dist/claude-update --version)" = "claude-update $VERSION"
+          python3 .github/scripts/auto-release.py notes \
+            --amd64-version "$AMD64_VERSION" \
+            --arm64-version "$ARM64_VERSION" \
+            --tag "$TAG" \
+            --fingerprint "$FINGERPRINT" \
+            --out dist/RELEASE_NOTES.md
           (cd dist && sha256sum -c --strict SHA256SUMS)
           {
             echo "sums_sha256=$(sha256sum dist/SHA256SUMS | awk '{print $1}')"
@@ -148,6 +137,8 @@ jobs:
 
   verify:
     name: Verify (Python ${{ matrix.python-version }})
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -172,19 +163,20 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install --require-hashes -r requirements-test.txt
 
-      - name: Run offline tests
+      - name: Compile and test
         run: make test PYTHON=python
 
   publish:
     name: Publish release
-    needs: [validate, verify]
+    needs:
+      - plan
+      - stage
+      - verify
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-    concurrency:
-      group: release
-      cancel-in-progress: false
     steps:
       - name: Download staged release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -192,24 +184,32 @@ jobs:
           name: release-assets
           path: dist
 
-      - name: Verify staged release assets
+      - name: Verify staged artifact integrity
         env:
-          EXPECTED_SUMS_SHA256: ${{ needs.validate.outputs.sums_sha256 }}
-          EXPECTED_NOTES_SHA256: ${{ needs.validate.outputs.notes_sha256 }}
+          EXPECTED_SUMS_SHA256: ${{ needs.stage.outputs.sums_sha256 }}
+          EXPECTED_NOTES_SHA256: ${{ needs.stage.outputs.notes_sha256 }}
         run: |
           set -euo pipefail
-          printf '%s  dist/SHA256SUMS\n%s  dist/RELEASE_NOTES.md\n' \
-            "$EXPECTED_SUMS_SHA256" "$EXPECTED_NOTES_SHA256" \
-            | sha256sum -c --strict -
           python3 - <<'PY'
-          from pathlib import Path
+          import hashlib
           import sys
+          from pathlib import Path
+          import os
 
           dist = Path("dist")
-          got_files = sorted(p.name for p in dist.iterdir())
+          actual_files = sorted(p.name for p in dist.iterdir())
           want_files = ["RELEASE_NOTES.md", "SHA256SUMS", "claude-update", "install.sh", "uninstall.sh"]
-          if got_files != want_files:
-              sys.exit(f"Unexpected files in dist/: got {got_files!r}, expected {want_files!r}")
+          if actual_files != want_files:
+              sys.exit(f"Unexpected files in dist/: got {actual_files!r}, expected {want_files!r}")
+
+          for filename, env_name in (
+              ("SHA256SUMS", "EXPECTED_SUMS_SHA256"),
+              ("RELEASE_NOTES.md", "EXPECTED_NOTES_SHA256"),
+          ):
+              got = hashlib.sha256((dist / filename).read_bytes()).hexdigest()
+              want = os.environ[env_name].strip()
+              if not want or got != want:
+                  sys.exit(f"Artifact integrity mismatch for {filename}: got {got}, expected {want}")
 
           sums_entries = sorted(
               line.split()[1].lstrip("*")
@@ -229,7 +229,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          TITLE: ${{ needs.plan.outputs.title }}
+          IS_LATEST: ${{ needs.plan.outputs.is-latest }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           expected="SHA256SUMS,claude-update,install.sh,uninstall.sh"
@@ -279,15 +282,15 @@ jobs:
           fi
 
           if [[ "$state" == "draft" ]]; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
-            gh release edit "$TAG" --title "$TAG" --notes-file dist/RELEASE_NOTES.md
-          else
-            gh release create "$TAG" "${assets[@]}" \
-              --draft \
-              --title "$TAG" \
-              --notes-file dist/RELEASE_NOTES.md \
-              --verify-tag
+            echo "Deleting stale draft release ${TAG}"
+            gh release delete "$TAG" --yes
           fi
+
+          gh release create "$TAG" "${assets[@]}" \
+            --draft \
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file dist/RELEASE_NOTES.md
 
           assets_ok=0
           asset_diag=""
@@ -304,23 +307,5 @@ jobs:
             exit 1
           fi
 
-          published_tags="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
-          is_latest="$(python3 - "$TAG" "$published_tags" <<'PY'
-          import re
-          import sys
-
-          def parse_semver(raw: str) -> tuple[int, int, int] | None:
-              m = re.match(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)\Z", raw.strip())
-              return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
-
-          target = parse_semver(sys.argv[1])
-          if target is None:
-              sys.exit(f"Invalid SemVer tag: {sys.argv[1]!r}")
-          existing = [
-              v for line in sys.argv[2].splitlines() if (v := parse_semver(line)) is not None
-          ]
-          print("true" if all(target >= v for v in existing) else "false")
-          PY
-          )"
-
-          gh release edit "$TAG" --tag "$TAG" --verify-tag --draft=false "--latest=${is_latest}"
+          gh release edit "$TAG" --draft=false "--latest=${IS_LATEST}"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "false"

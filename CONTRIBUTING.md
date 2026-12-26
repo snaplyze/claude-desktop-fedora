@@ -49,7 +49,7 @@ Open tasks, plans, audits, hypotheses, and status live only in the [GitHub issue
 - Use the issue templates and the available issue types (`Task`, `Bug`, `Feature`). Available labels are `accessibility`, `bug`, `documentation`, `duplicate`, `enhancement`, `good first issue`, `help wanted`, `invalid`, `question`, `wontfix`, `dependencies`, `python`, and `github-actions`.
 - Dedicated `idea`, `hypothesis`, and priority labels are not configured; do not create or change repository labels without the owner's approval. Mark hypotheses with the `question` label and a `HYP-*` title prefix, and put priority and dependencies (`blocked-by`/`blocking`) in the issue body.
 - Record source, evidence, boundaries ("do not touch"), acceptance criteria, dependencies, and status (including `BLOCKED` conditions and PR/SHA) in the issue. Describe dependency links with sub-issues/dependencies when available or explicitly in the body.
-- Closing an issue or milestone, or adding/removing labels, does not trigger a release or workflow. CI runs on push/PR/`workflow_dispatch`, CodeQL on push/PR/schedule/`workflow_dispatch`, the upstream smoke test on schedule/manual dispatch, and `release.yml` only on tags matching `v[0-9]+.[0-9]+.[0-9]+`.
+- Closing an issue or milestone, or adding/removing labels, does not trigger a release or workflow. CI runs on push/PR/`workflow_dispatch`, CodeQL on push/PR/schedule/`workflow_dispatch`, the upstream smoke test on schedule/manual dispatch, and `release.yml` on schedule (`17 */4 * * *`), `workflow_dispatch`, or pushes to `main` touching runtime release inputs (`claude-update`, `install.sh`, `uninstall.sh`, `.github/scripts/auto-release.py`, or `.github/workflows/release.yml`).
 
 ## Commit messages
 
@@ -78,4 +78,4 @@ Small fixes can go straight to a pull request. For larger changes, open an issue
 
 ## Releases
 
-Releases are maintained by the project owner. See [docs/RELEASING.md](docs/RELEASING.md) for the tag and release workflow.
+Releases are automated from upstream Anthropic Claude Desktop versions via `.github/scripts/auto-release.py` and `.github/workflows/release.yml`. See [docs/RELEASING.md](docs/RELEASING.md) for the versioning and release pipeline.

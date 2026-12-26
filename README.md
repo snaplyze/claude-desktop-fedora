@@ -245,6 +245,7 @@ claude-update uninstall --self
 - **Offline test suite:** comprehensive unit and integration tests running against a real Ed25519-signed mock APT repository on `127.0.0.1` across Python `3.10`–`3.15` ([ci.yml](.github/workflows/ci.yml)).
 - **Static analysis & linting:** `ruff`, `shellcheck`, `bash -n`, and GitHub CodeQL for Python and GitHub Actions ([codeql.yml](.github/workflows/codeql.yml)).
 - **Live upstream monitor:** weekly scheduled workflow running `claude-update verify-upstream --download` against `downloads.claude.ai` to catch upstream layout changes early ([upstream-smoke-test.yml](.github/workflows/upstream-smoke-test.yml)).
+- **Automated upstream releases:** releases are built and published automatically from verified upstream versions (`v<X.Y.Z>`, or `v<X.Y.Z>.<N>` on installer updates) with `SHA256SUMS` ([release.yml](.github/workflows/release.yml), [Releasing](docs/RELEASING.md)).
 - **Tracker:** open tasks, plans, audits, milestones, and hypotheses live in [GitHub Issues](https://github.com/snaplyze/claude-desktop-fedora/issues); local plan or audit files are not kept in the repository.
 
 ```bash
