@@ -463,6 +463,20 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotRegex(rendered, r"@[A-Z0-9_]+@")
             self.assertIn("v20.3155.1", rendered)
             self.assertIn("Claude Desktop 20.3155.1", rendered)
+            # Keep hero install snippets compact enough to avoid desktop horizontal scrollbars.
+            for snippet_id in ("cmd-release", "cmd-preview", "cmd-clone"):
+                match = re.search(
+                    rf'<code id="{snippet_id}">(.*?)</code>', rendered, re.DOTALL
+                )
+                self.assertIsNotNone(match, snippet_id)
+                assert match is not None
+                import html as html_mod
+
+                snippet_lines = html_mod.unescape(match.group(1)).splitlines()
+                for line in snippet_lines:
+                    self.assertLessEqual(
+                        len(line), 65, f"{snippet_id} line too wide ({len(line)}): {line!r}"
+                    )
             self.assertTrue((out_dir / "styles.css").is_file())
             self.assertTrue((out_dir / "app.js").is_file())
             self.assertTrue((out_dir / "assets" / "favicon.svg").is_file())

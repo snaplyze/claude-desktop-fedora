@@ -136,8 +136,8 @@
                   <span data-i18n="copy">Copy</span>
                 </button>
               </div>
-              <pre class="code-pre" tabindex="0"><code id="cmd-release">URL=https://github.com/@REPO@/releases/latest/download/install.sh
-bash &lt;(curl -fsSL "$URL")</code></pre>
+              <pre class="code-pre" tabindex="0"><code id="cmd-release">BASE=https://github.com/@REPO@/releases
+bash &lt;(curl -fsSL "$BASE/latest/download/install.sh")</code></pre>
             </div>
 
             <p class="terminal-note" data-i18n="releaseNote">
@@ -150,8 +150,8 @@ bash &lt;(curl -fsSL "$URL")</code></pre>
                   <span data-i18n="copy">Copy</span>
                 </button>
               </div>
-              <pre class="code-pre" tabindex="0"><code id="cmd-preview">URL=https://github.com/@REPO@/releases/latest/download/install.sh
-bash &lt;(curl -fsSL "$URL") --dry-run
+              <pre class="code-pre" tabindex="0"><code id="cmd-preview">BASE=https://github.com/@REPO@/releases
+bash &lt;(curl -fsSL "$BASE/latest/download/install.sh") --dry-run
 claude-update verify-upstream --download</code></pre>
             </div>
           </div>
