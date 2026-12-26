@@ -1218,6 +1218,96 @@ class HelperTests(unittest.TestCase):
             ):
                 cli.check_free_space(deep)
 
+    def test_write_file_atomic_fsyncs_file_before_replace_and_parent_dir_after(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_home = Path(tmp) / "var" / "home"
+            real_home.mkdir(parents=True)
+            link_home = Path(tmp) / "home"
+            link_home.symlink_to(real_home)
+            target = link_home / "state" / "manifest.json"
+            payload = b'{"version": "1.2.3"}\n'
+
+            events: list[tuple[str, int | bool]] = []
+            closed_fds: list[int] = []
+            dir_fds: list[int] = []
+            real_fsync = os.fsync
+            real_replace = os.replace
+            real_close = os.close
+
+            def record_fsync(fd: int) -> None:
+                st = os.fstat(fd)
+                if stat.S_ISDIR(st.st_mode):
+                    self.assertTrue(os.path.samestat(st, os.stat(target.parent)))
+                    dir_fds.append(fd)
+                    events.append(("fsync_dir", fd))
+                elif stat.S_ISREG(st.st_mode):
+                    self.assertEqual(st.st_size, len(payload))
+                    self.assertEqual(stat.S_IMODE(st.st_mode), 0o644)
+                    events.append(("fsync_file", st.st_size))
+                else:
+                    self.fail(f"unexpected fd mode: {st.st_mode}")
+                real_fsync(fd)
+
+            def record_replace(src: str | Path, dst: str | Path) -> None:
+                events.append(("replace", True))
+                real_replace(src, dst)
+
+            def record_close(fd: int) -> None:
+                closed_fds.append(fd)
+                real_close(fd)
+
+            with (
+                mock.patch.object(cli.os, "fsync", side_effect=record_fsync),
+                mock.patch.object(cli.os, "replace", side_effect=record_replace),
+                mock.patch.object(cli.os, "close", side_effect=record_close),
+            ):
+                cli.write_file_atomic(target, payload, mode=0o644)
+
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o644)
+            self.assertEqual([p.name for p in target.parent.iterdir()], ["manifest.json"])
+            self.assertEqual(
+                [name for name, _ in events],
+                ["fsync_file", "replace", "fsync_dir"],
+            )
+            self.assertEqual(len(dir_fds), 1)
+            self.assertIn(dir_fds[0], closed_fds)
+
+            # A failure during file fsync must preserve the old file and remove the temp file.
+            def fail_file_fsync(fd: int) -> None:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("simulated EIO")
+                real_fsync(fd)
+
+            with (
+                mock.patch.object(cli.os, "fsync", side_effect=fail_file_fsync),
+                self.assertRaisesRegex(OSError, "simulated EIO"),
+            ):
+                cli.write_file_atomic(target, b"corrupted", mode=0o644)
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual([p.name for p in target.parent.iterdir()], ["manifest.json"])
+
+            # A failure during dir fsync must still close dir_fd and propagate the error.
+            failed_dir_fds: list[int] = []
+            closed_fds.clear()
+
+            def fail_dir_fsync(fd: int) -> None:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    failed_dir_fds.append(fd)
+                    raise OSError("simulated dir EIO")
+                real_fsync(fd)
+
+            with (
+                mock.patch.object(cli.os, "fsync", side_effect=fail_dir_fsync),
+                mock.patch.object(cli.os, "close", side_effect=record_close),
+                self.assertRaisesRegex(OSError, "simulated dir EIO"),
+            ):
+                cli.write_file_atomic(target, b'{"version": "1.2.4"}\n', mode=0o644)
+            self.assertEqual(len(failed_dir_fds), 1)
+            self.assertIn(failed_dir_fds[0], closed_fds)
+
 
 if __name__ == "__main__":
     unittest.main()
