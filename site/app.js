@@ -174,15 +174,25 @@
   };
 
   var liveStatus = document.getElementById('live-status');
+  var announceTimer = null;
   var currentLang = 'en';
   var currentTheme = 'system';
 
   function announce(msg) {
     if (!liveStatus) return;
-    liveStatus.textContent = '';
-    window.setTimeout(function () {
+    if (announceTimer) {
+      window.clearTimeout(announceTimer);
+      announceTimer = null;
+    }
+    if (liveStatus.textContent === msg) {
+      liveStatus.textContent = '';
+      announceTimer = window.setTimeout(function () {
+        announceTimer = null;
+        liveStatus.textContent = msg;
+      }, 20);
+    } else {
       liveStatus.textContent = msg;
-    }, 20);
+    }
   }
 
   function safeStorageGet(key) {
@@ -383,14 +393,18 @@
           var origKey = labelSpan ? labelSpan.getAttribute('data-i18n') : null;
           copyText(text).then(function () {
             var dict = STRINGS[currentLang];
+            var copyMsg = dict.copiedAnnounce;
             btn.setAttribute('data-copied', 'true');
             if (labelSpan) labelSpan.textContent = dict.copied;
-            announce(dict.copiedAnnounce);
+            announce(copyMsg);
             if (resetTimer) window.clearTimeout(resetTimer);
             resetTimer = window.setTimeout(function () {
               btn.removeAttribute('data-copied');
               if (labelSpan && origKey && STRINGS[currentLang][origKey]) {
                 labelSpan.textContent = STRINGS[currentLang][origKey];
+              }
+              if (liveStatus && liveStatus.textContent === copyMsg) {
+                liveStatus.textContent = '';
               }
             }, 2200);
           }).catch(function () {
