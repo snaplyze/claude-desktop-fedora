@@ -608,9 +608,15 @@ class HttpTests(unittest.TestCase):
                     self.assertEqual(connections, conns_before + 1)
 
     def test_expected_size_aborts_early_and_local_write_error_is_update_error(self) -> None:
+        import contextlib
+        import socket
+        import threading
         from http.server import BaseHTTPRequestHandler
 
+        chunk = b"A" * 16384
+        total_chunks = 2048  # 32 MiB: far exceeds loopback send/recv buffers and max_bytes.
         sent_bytes = 0
+        early_done = threading.Event()
 
         class ChunkedHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -620,39 +626,50 @@ class HttpTests(unittest.TestCase):
 
             def do_GET(self) -> None:  # noqa: N802
                 nonlocal sent_bytes
+                is_early = self.path == "/stream-early"
+                if is_early:
+                    with contextlib.suppress(OSError):
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
                 self.send_response(200)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                chunk = b"A" * 4096
+                count = total_chunks if is_early else 1
                 try:
-                    for _ in range(500):
+                    for _ in range(count):
                         self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
                         self.wfile.flush()
-                        sent_bytes += len(chunk)
+                        if is_early:
+                            sent_bytes += len(chunk)
                     self.wfile.write(b"0\r\n\r\n")
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
+                finally:
+                    if is_early:
+                        early_done.set()
 
         base = self._start_server(ChunkedHandler)
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "small"
             with self.assertRaises(cli.UpdateError) as cm:
                 cli.http_get(
-                    f"{base}/stream",
+                    f"{base}/stream-early",
                     dest,
                     max_bytes=10_000_000,
                     expected_size=100,
                     allow_insecure=True,
                 )
             self.assertNotIsInstance(cm.exception, cli.NetworkError)
-            # Partial file must be cleaned up and stream aborted well below full 200 KiB.
+            self.assertIn("expected 100 bytes", str(cm.exception))
+            # Partial file must be cleaned up and stream aborted well below the full 32 MiB stream.
             self.assertFalse(dest.exists())
-            self.assertLess(sent_bytes, 500 * 4096)
+            self.assertTrue(early_done.wait(timeout=5))
+            self.assertLess(sent_bytes, total_chunks * len(chunk))
+            self.assertLess(sent_bytes, 10_000_000)
 
             # Local disk write error (e.g. ENOSPC / missing parent dir) -> UpdateError (exit 1).
             with self.assertRaises(cli.UpdateError) as cm2:
                 cli.http_get(
-                    f"{base}/stream",
+                    f"{base}/stream-err",
                     Path(tmp) / "no-such-dir" / "out",
                     max_bytes=10_000_000,
                     allow_insecure=True,
