@@ -193,7 +193,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and i
 
 Installing enables `claude-update.timer` (once daily via `systemd --user`).
 
-- **Notify mode (default):** displays a desktop notification with an **Update** button backed by a transient `systemd-run --user` unit. Falls back to a plain notification if `systemd-run` is unavailable, and skips quietly when no notification daemon is active.
+- **Notify mode (default):** displays a desktop notification with an **Update** button backed by a transient `systemd-run --user` unit. Clicking **Update** runs `claude-update update` in the background and reports the result in a follow-up notification. Falls back to a plain notification if `systemd-run` is unavailable, and skips quietly when no notification daemon is active.
 - **Auto-update mode:** run `claude-update config --auto-update on` to install new versions automatically in the background.
 - **Zero-disruption upgrades:** the previous version stays side-by-side with the new one (and running version directories are never pruned), so an active Claude Desktop window keeps running cleanly until you restart it.
 
@@ -245,6 +245,7 @@ claude-update uninstall --self
 - **Offline test suite:** comprehensive unit and integration tests running against a real Ed25519-signed mock APT repository on `127.0.0.1` across Python `3.10`–`3.15` ([ci.yml](.github/workflows/ci.yml)).
 - **Static analysis & linting:** `ruff`, `shellcheck`, `bash -n`, and GitHub CodeQL for Python and GitHub Actions ([codeql.yml](.github/workflows/codeql.yml)).
 - **Live upstream monitor:** weekly scheduled workflow running `claude-update verify-upstream --download` against `downloads.claude.ai` to catch upstream layout changes early ([upstream-smoke-test.yml](.github/workflows/upstream-smoke-test.yml)).
+- **Tracker:** open tasks, plans, audits, milestones, and hypotheses live in [GitHub Issues](https://github.com/snaplyze/claude-desktop-fedora/issues); local plan or audit files are not kept in the repository.
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
@@ -254,7 +255,7 @@ make check
 > [!NOTE]
 > Claude Desktop for Linux is Anthropic's beta. If Anthropic changes the package layout, `claude-update` refuses to install rather than guessing.
 
-**Documentation:** [Architecture](docs/ARCHITECTURE.md) · [Upstream Notes](docs/UPSTREAM-NOTES.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Releasing](docs/RELEASING.md)
+**Documentation:** [Architecture](docs/ARCHITECTURE.md) · [Upstream Notes](docs/UPSTREAM-NOTES.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Releasing](docs/RELEASING.md) · [Issues](https://github.com/snaplyze/claude-desktop-fedora/issues)
 
 ---
 

@@ -42,6 +42,15 @@ python3 -m unittest discover -s tests -v
 
 The test suite is offline. It serves a mock Anthropic repository, signed with a throwaway GPG key, from `127.0.0.1`; `gpg` is required to run it.
 
+## Issue tracker and plans
+
+Open tasks, plans, audits, hypotheses, and status live only in the [GitHub issue tracker](https://github.com/snaplyze/claude-desktop-fedora/issues) and its Milestones. Do not add local plan, audit, TODO, roadmap, matrix, or progress-log files to the repository; completed history stays in Git and closed issues/PRs. Structural, evergreen facts belong in `README*.md`, `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/UPSTREAM-NOTES.md`, `docs/RELEASING.md`, and this file.
+
+- Use the issue templates and the available issue types (`Task`, `Bug`, `Feature`). Available labels are `accessibility`, `bug`, `documentation`, `duplicate`, `enhancement`, `good first issue`, `help wanted`, `invalid`, `question`, `wontfix`, `dependencies`, `python`, and `github-actions`.
+- Dedicated `idea`, `hypothesis`, and priority labels are not configured; do not create or change repository labels without the owner's approval. Mark hypotheses with the `question` label and a `HYP-*` title prefix, and put priority and dependencies (`blocked-by`/`blocking`) in the issue body.
+- Record source, evidence, boundaries ("do not touch"), acceptance criteria, dependencies, and status (including `BLOCKED` conditions and PR/SHA) in the issue. Describe dependency links with sub-issues/dependencies when available or explicitly in the body.
+- Closing an issue or milestone, or adding/removing labels, does not trigger a release or workflow. CI runs on push/PR/`workflow_dispatch`, CodeQL on push/PR/schedule/`workflow_dispatch`, the upstream smoke test on schedule/manual dispatch, and `release.yml` only on tags matching `v[0-9]+.[0-9]+.[0-9]+`.
+
 ## Commit messages
 
 Use [Conventional Commits](https://www.conventionalcommits.org/):
@@ -63,9 +72,9 @@ Keep the subject imperative and under ~72 characters.
 3. Keep the diff focused; avoid unrelated formatting churn.
 4. Update the README or changelog when user-facing behavior changes.
 5. Make sure `make check` passes.
-6. Fill in the pull request template and link the related issue.
+6. Fill in the pull request template and link the related issue (`Closes #N` when the PR completes it).
 
-Small fixes can go straight to a pull request. For larger changes, open an issue first so the approach can be agreed on.
+Small fixes can go straight to a pull request. For larger changes, open an issue or milestone first so the approach can be agreed on. Keep plans and task status in the tracker, not in repository files.
 
 ## Releases
 

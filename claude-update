@@ -612,6 +612,9 @@ class HttpSession:
                 except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
                     self._drop_conn(key)
                     raise NetworkError(f"download failed: {current_url}: {exc}") from exc
+                except ValueError as exc:
+                    self._drop_conn(key)
+                    raise UpdateError(f"{current_url}: invalid HTTP response: {exc}") from exc
             assert resp is not None and entry is not None
 
             if resp.status in {301, 302, 303, 307, 308}:

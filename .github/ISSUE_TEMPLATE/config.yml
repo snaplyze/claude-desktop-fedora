@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Open tasks, milestones, and hypotheses
+    url: https://github.com/snaplyze/claude-desktop-fedora/issues
+    about: The GitHub tracker is the only registry for plans, audits, roadmaps, and status; repository files are structural and evergreen only.
   - name: Questions and ideas
     url: https://github.com/snaplyze/claude-desktop-fedora/discussions
     about: Ask usage questions, share setups, or discuss an idea before opening an issue.
