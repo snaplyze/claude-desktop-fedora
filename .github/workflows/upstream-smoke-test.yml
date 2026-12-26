@@ -59,12 +59,90 @@ jobs:
           fi
           python -u claude-update verify-upstream "${args[@]}" 2>&1 | tee "${RUNNER_TEMP}/smoke-output.txt"
 
+      - name: Log verified Release headers
+        if: steps.smoke.outcome == 'success'
+        run: |
+          set -o pipefail
+          python3 - <<'PY' | tee "${RUNNER_TEMP}/release-headers.txt"
+          import importlib.machinery
+          import importlib.util
+          import os
+          import re
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          loader = importlib.machinery.SourceFileLoader("cu", "claude-update")
+          spec = importlib.util.spec_from_loader(loader.name, loader)
+          assert spec is not None
+          cu = importlib.util.module_from_spec(spec)
+          sys.modules["cu"] = cu
+          loader.exec_module(cu)
+
+          wanted = ("suite", "codename", "origin", "label", "components", "architectures", "valid-until")
+          upstream = cu.Upstream()
+          with cu.HttpSession() as session, tempfile.TemporaryDirectory() as td:
+              work = Path(td)
+              key = work / "key.asc"
+              cu.http_get(upstream.key_url, key, max_bytes=cu.MAX_TEXT_BYTES, session=session)
+              gnupg = work / "gnupg"
+              gnupg.mkdir(mode=0o700)
+              try:
+                  cu._run_gpg(gnupg, "--import", str(key))
+                  listing = cu._run_gpg(gnupg, "--with-colons", "--fingerprint", "--list-keys")
+                  if not re.search(rf"^fpr:+{upstream.key_fingerprint}:", listing.stdout, re.MULTILINE):
+                      raise cu.UpdateError("signing key fingerprint mismatch")
+                  inrelease = work / "InRelease"
+                  release = work / "Release"
+                  try:
+                      cu.http_get(
+                          f"{upstream.repo_url}/dists/stable/InRelease",
+                          inrelease,
+                          max_bytes=cu.MAX_TEXT_BYTES,
+                          session=session,
+                      )
+                  except cu.NetworkError as exc:
+                      if exc.status != 404:
+                          raise
+                      release_gpg = work / "Release.gpg"
+                      cu.http_get(
+                          f"{upstream.repo_url}/dists/stable/Release",
+                          release,
+                          max_bytes=cu.MAX_TEXT_BYTES,
+                          session=session,
+                      )
+                      cu.http_get(
+                          f"{upstream.repo_url}/dists/stable/Release.gpg",
+                          release_gpg,
+                          max_bytes=cu.MAX_TEXT_BYTES,
+                          session=session,
+                      )
+                      cu.verify_release_detached(gnupg, release_gpg, release, upstream.key_fingerprint)
+                  else:
+                      cu.verify_inrelease(gnupg, inrelease, release, upstream.key_fingerprint, err=sys.stderr)
+              finally:
+                  cu.run_command(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], timeout=15)
+
+              fields = {}
+              for line in release.read_text(encoding="utf-8", errors="replace").splitlines():
+                  if line[:1] in {" ", "\t"} or ":" not in line:
+                      continue
+                  k, _, v = line.partition(":")
+                  kl = k.strip().lower()
+                  if kl in wanted and kl not in fields:
+                      clean = re.sub(r"[\x00-\x1f\x7f]+", " ", v).strip()
+                      fields[kl] = clean
+              for name in wanted:
+                  print(f"{name}: {fields.get(name, '<absent>')}")
+          PY
+
       - name: Publish step summary
         if: always()
         env:
           SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
           SMOKE_ARCH: ${{ matrix.arch }}
           SMOKE_OUTPUT: ${{ runner.temp }}/smoke-output.txt
+          RELEASE_HEADERS: ${{ runner.temp }}/release-headers.txt
         run: |
           python3 - <<'PY'
           import os
@@ -74,7 +152,16 @@ jobs:
           outcome = os.environ["SMOKE_OUTCOME"]
           arch = os.environ["SMOKE_ARCH"]
           output_path = Path(os.environ["SMOKE_OUTPUT"])
+          headers_path = Path(os.environ["RELEASE_HEADERS"])
           summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+          def add_fenced(title, path):
+              if not (path.is_file() and path.stat().st_size > 0):
+                  return
+              text = path.read_text(encoding="utf-8", errors="replace").rstrip("\n")
+              runs = [len(m.group(0)) for m in re.finditer(r"~+", text)]
+              fence = "~" * max(4, (max(runs) + 1) if runs else 4)
+              lines.extend([title, "", f"{fence}text", text, fence, ""])
 
           lines = [
               f"## Upstream Smoke Test ({arch})",
@@ -82,11 +169,8 @@ jobs:
               f"- **Outcome:** `{outcome}`",
               "",
           ]
-          if output_path.is_file() and output_path.stat().st_size > 0:
-              text = output_path.read_text(encoding="utf-8", errors="replace").rstrip("\n")
-              runs = [len(m.group(0)) for m in re.finditer(r"~+", text)]
-              fence = "~" * max(4, (max(runs) + 1) if runs else 4)
-              lines.extend([f"{fence}text", text, fence, ""])
+          add_fenced("### Output", output_path)
+          add_fenced("### Verified Release headers", headers_path)
           with summary_path.open("a", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
           PY
